@@ -23,6 +23,13 @@ struct HybridPhotoSearchEngine {
         let tagMatched: Bool
     }
 
+    private static let documentIntentKeywords: [String] = [
+        "영수증", "필기", "메모", "문서", "캡처", "노트", "악보", "타브", "공부",
+        "수학", "행렬", "코드", "책", "표", "글", "티켓", "쿠폰", "기프티콘",
+        "시험", "과제", "레포트", "일정", "시간표", "달력", "명함", "간판", "메뉴",
+        "pdf", "note", "doc", "receipt", "screen", "code", "tab", "sheet", "text"
+    ]
+
     /// 한국어 조사 접미사 제거(어간 2글자 이상 유지) — OCR 키워드 매칭 정밀도 향상
     private nonisolated static func stripKoreanParticle(_ token: String) -> String {
         let suffixes = ["에서", "으로", "까지", "부터", "처럼", "은", "는", "이", "가", "을", "를", "의", "에", "로", "와", "과", "도", "만"]
@@ -58,6 +65,7 @@ struct HybridPhotoSearchEngine {
 
         // 3어절 이상 시각 묘사 문장("기타를 들고 있는 사람" 등)은 원문 전체가 OCR에 그대로 들어있는 경우만 OCR 통과
         let isDescriptiveSentence = rawTokens.count >= 3
+        let isDocumentQuery = documentIntentKeywords.contains(where: { normalizedQuery.contains($0) })
         let stemTokens = Array(
             Set(rawTokens.map { stripKoreanParticle($0) }.filter { $0.count >= 2 })
         )
@@ -165,12 +173,20 @@ struct HybridPhotoSearchEngine {
                 }
             }
 
+            // 2.5) 밀집 텍스트 문서/필기(굿노트·메모·캡처) 오탐 억제:
+            //      사진에 글자가 빽빽한데(>=45자) 검색어가 문서 의도도 아니고 OCR에도 안 걸렸다면
+            //      시각 사물("타이어", "기타" 등) 검색에 필기/캡처가 끼지 않도록 소폭 감점
+            var adjustedVisualScore = visualScore
+            if hasVisual, !ocrMatched, !isDocumentQuery, ocrLower.count >= 45 {
+                adjustedVisualScore -= 0.024
+            }
+
             if hasVisual || ocrMatched || tagMatched {
                 scored.append(
                     SearchHit(
                         photoId: item.id,
-                        totalScore: visualScore + ocrScore + tagScore,
-                        visualScore: visualScore,
+                        totalScore: adjustedVisualScore + ocrScore + tagScore,
+                        visualScore: adjustedVisualScore,
                         ocrMatched: ocrMatched,
                         tagMatched: tagMatched
                     )

@@ -27,12 +27,14 @@ on:
           - none
           - speed_base256
           - accuracy_so400m384
+          - accuracy_so400m384_v4
       quantize:
         description: "Core ML weight quantization"
         required: false
-        default: "int8"
+        default: "int8_block"
         type: choice
         options:
+          - int8_block
           - int8
           - fp16
 
@@ -66,7 +68,7 @@ jobs:
         env:
           GH_TOKEN: ${{ github.token }}
           MODEL_VARIANT: ${{ github.event.inputs.model_variant }}
-          QUANTIZE: ${{ github.event.inputs.quantize || 'int8' }}
+          QUANTIZE: ${{ github.event.inputs.quantize || 'int8_block' }}
         run: |
           set -e
           python3 -m pip install --upgrade pip

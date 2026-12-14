@@ -164,6 +164,14 @@ def build_swift_tokenizer_json(
 def quantize_mlmodel(ml_model, mode: str):
     import coremltools.optimize.coreml as cto
 
+    if mode == "int8_block":
+        op_cfg = cto.OpLinearQuantizerConfig(
+            mode="linear_symmetric",
+            dtype="int8",
+            granularity="per_block",
+            block_size=32,
+        )
+        return cto.linear_quantize_weights(ml_model, cto.OptimizationConfig(global_config=op_cfg))
     if mode == "int8":
         op_cfg = cto.OpLinearQuantizerConfig(mode="linear_symmetric", dtype="int8", granularity="per_channel")
         return cto.linear_quantize_weights(ml_model, cto.OptimizationConfig(global_config=op_cfg))
@@ -177,8 +185,8 @@ def main():
     ap = argparse.ArgumentParser()
     ap.add_argument("--model-dir", required=True)
     ap.add_argument("--out-dir", required=True)
-    ap.add_argument("--quantize", choices=["fp16", "int8", "palettize6"], default="int8")
-    ap.add_argument("--min-ios", choices=["17", "18"], default="17")
+    ap.add_argument("--quantize", choices=["fp16", "int8", "int8_block", "palettize6"], default="int8_block")
+    ap.add_argument("--min-ios", choices=["17", "18"], default="18")
     ap.add_argument("--part", choices=["all", "vision", "text"], default="all")
     ap.add_argument("--trace-only", action="store_true", help="Only verify PyTorch JIT tracing (no coremltools)")
     args = ap.parse_args()
@@ -208,7 +216,7 @@ def main():
         if not args.trace_only:
             import coremltools as ct
 
-            ios_target = ct.target.iOS17 if args.min_ios == "17" else ct.target.iOS18
+            ios_target = ct.target.iOS18 if (args.min_ios == "18" or args.quantize == "int8_block") else ct.target.iOS17
             ml_img = ct.convert(
                 traced_img,
                 inputs=[ct.TensorType(name="pixel_values", shape=(1, 3, img_sz, img_sz), dtype=np.float32)],
@@ -248,7 +256,7 @@ def main():
         if not args.trace_only:
             import coremltools as ct
 
-            ios_target = ct.target.iOS17 if args.min_ios == "17" else ct.target.iOS18
+            ios_target = ct.target.iOS18 if (args.min_ios == "18" or args.quantize == "int8_block") else ct.target.iOS17
             ml_txt = ct.convert(
                 traced_txt,
                 inputs=[ct.TensorType(name="input_ids", shape=(1, max_len), dtype=np.int32)],

@@ -5,10 +5,10 @@
 //  Created by Potatostore on 7/8/26.
 //
 
+import Foundation
 import Photos
 import Vision
 import UIKit
-import FoundationModels
 
 enum PhotoError: Error{
     case cgImageConvertFailed
@@ -16,15 +16,22 @@ enum PhotoError: Error{
     case imageLoadTimedOut
 }
 
+struct PhotoIndexPayload: Sendable {
+    let embedding: [Float]
+    let ocrText: String
+    let legacyLabels: [String]
+}
+
 extension Photo{
-    func loadCgImage() async throws -> CGImage{
-        try await withThrowingTaskGroup(of: CGImage.self) { group in
+    func loadCgImage(maxDimension: CGFloat? = nil) async throws -> CGImage{
+        let asset = self.asset
+        return try await withThrowingTaskGroup(of: CGImage.self) { group in
             group.addTask {
-                try await Self.requestCgImage(for: self.asset)
+                try await Self.requestCgImage(for: asset, maxDimension: maxDimension)
             }
 
             group.addTask {
-                try await Task.sleep(nanoseconds: 4_000_000_000)
+                try await Task.sleep(nanoseconds: 5_000_000_000)
                 throw PhotoError.imageLoadTimedOut
             }
 
@@ -36,17 +43,25 @@ extension Photo{
         }
     }
 
-    private static func requestCgImage(for asset: PHAsset) async throws -> CGImage {
+    private nonisolated static func requestCgImage(for asset: PHAsset, maxDimension: CGFloat?) async throws -> CGImage {
         let phImageManager = PHImageManager.default()
         let phImageOption = PHImageRequestOptions()
 
         phImageOption.deliveryMode = .highQualityFormat
+        phImageOption.resizeMode = maxDimension == nil ? .none : .fast
         phImageOption.isSynchronous = false
+        phImageOption.isNetworkAccessAllowed = false
+
+        let targetSize: CGSize = if let maxDimension {
+            CGSize(width: maxDimension, height: maxDimension)
+        } else {
+            PHImageManagerMaximumSize
+        }
 
         return try await withCheckedThrowingContinuation{continuation in
             phImageManager.requestImage(
                 for: asset,
-                targetSize: PHImageManagerMaximumSize,
+                targetSize: targetSize,
                 contentMode: .aspectFit,
                 options: phImageOption
             ) { uiImage, info in
@@ -66,6 +81,54 @@ extension Photo{
 }
 
 struct PhotoToLabelService {
+    private let ocrService = PhotoOCRService()
+
+    /// 통합 온디바이스 인덱싱:
+    /// - Core ML SigLIP 2 모델이 번들에 있으면: 이미지 임베딩 추출 + Vision OCR 수행
+    /// - 모델이 아직 없으면: Vision OCR + 기존 VNClassifyImageRequest(폴백) 수행
+    func indexPhoto(photo: Photo, useCoreML: Bool, needsLegacyLabels: Bool) async -> PhotoIndexPayload? {
+        #if targetEnvironment(simulator)
+        return PhotoIndexPayload(
+            embedding: [],
+            ocrText: "",
+            legacyLabels: needsLegacyLabels ? ["시뮬레이터 미리보기"] : []
+        )
+        #else
+        guard let cgImage = try? await photo.loadCgImage(maxDimension: 1024) else {
+            return nil
+        }
+
+        let ocrService = self.ocrService
+
+        if useCoreML {
+            async let embeddingTask: [Float] = Task.detached(priority: .userInitiated) {
+                (try? GraphosCoreMLModelProvider.shared.encodeImage(cgImage)) ?? []
+            }.value
+            async let ocrTask: String = ocrService.recognizeText(in: cgImage)
+
+            let (embedding, ocrText) = await (embeddingTask, ocrTask)
+            return PhotoIndexPayload(
+                embedding: embedding,
+                ocrText: ocrText,
+                legacyLabels: []
+            )
+        } else {
+            async let ocrTask: String = ocrService.recognizeText(in: cgImage)
+            async let labelsTask: [String] = {
+                guard needsLegacyLabels else { return [] }
+                return (try? await Self.classifyWithTimeout(cgImage: cgImage)) ?? []
+            }()
+
+            let (ocrText, legacyLabels) = await (ocrTask, labelsTask)
+            return PhotoIndexPayload(
+                embedding: [],
+                ocrText: ocrText,
+                legacyLabels: legacyLabels
+            )
+        }
+        #endif
+    }
+
     func convertPhotoToLabel(photo: Photo) async throws -> [String]{
         #if targetEnvironment(simulator)
         // 시뮬레이터의 Vision on-device 추론(Neural Engine 에뮬레이션)이 응답 없이
@@ -74,9 +137,13 @@ struct PhotoToLabelService {
         // 실기기 빌드는 아래의 실제 Vision 파이프라인을 그대로 사용함.
         return ["시뮬레이터 미리보기"]
         #else
-        let cgImage = try await photo.loadCgImage()
+        let cgImage = try await photo.loadCgImage(maxDimension: 1024)
+        return try await Self.classifyWithTimeout(cgImage: cgImage)
+        #endif
+    }
 
-        return try await withThrowingTaskGroup(of: [String].self) { group in
+    private nonisolated static func classifyWithTimeout(cgImage: CGImage) async throws -> [String] {
+        try await withThrowingTaskGroup(of: [String].self) { group in
             group.addTask {
                 try await Self.classify(cgImage: cgImage)
             }
@@ -89,13 +156,12 @@ struct PhotoToLabelService {
             defer { group.cancelAll() }
             return try await group.next() ?? []
         }
-        #endif
     }
 
     // Vision의 perform(_:)은 동기 블로킹 호출이라 Swift 동시성의 협력형 스레드풀에서
     // 직접 실행하면(Task.detached) 풀 전체가 굶주릴 수 있음 — 전용 GCD 스레드에서 실행해
     // 타임아웃 Task가 항상 정상적으로 경합할 수 있도록 함
-    private static func classify(cgImage: CGImage) async throws -> [String] {
+    private nonisolated static func classify(cgImage: CGImage) async throws -> [String] {
         try await withCheckedThrowingContinuation { continuation in
             DispatchQueue.global(qos: .userInitiated).async {
                 let classifyRequest = VNClassifyImageRequest()

@@ -13,7 +13,7 @@ struct MainView: View {
     
     static let modelContainer: ModelContainer = {
         do {
-            return try ModelContainer(for: Label.self, SearchLog.self)
+            return try ModelContainer(for: Label.self, SearchLog.self, PhotoEmbedding.self)
         } catch {
             fatalError("데이터베이스를 열 수 없습니다: \(error)")
         }
@@ -24,14 +24,19 @@ struct MainView: View {
             switch mainViewModel.appStatus {
             case .loading:
                 LoadingView()
+                    .transition(.opacity)
                 
             case .idle:
                 IdleView()
+                    .transition(.opacity)
                 
             case .labelEditing:
                 LabelEditingView()
+                    .transition(.move(edge: .bottom).combined(with: .opacity))
             }
-        }.environmentObject(mainViewModel)
+        }
+        .animation(.easeInOut(duration: 0.28), value: mainViewModel.appStatus)
+        .environmentObject(mainViewModel)
     }
 }
 

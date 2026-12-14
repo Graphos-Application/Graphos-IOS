@@ -36,12 +36,15 @@ struct PhotoGridCell: View {
         }
         .contextMenu(menuItems: {
             Button {
-                mainViewModel.editingPhoto = photo
-                withAnimation {
-                    mainViewModel.appStatus = .labelEditing
-                }
+                mainViewModel.openPhotoDetail(photo: photo)
             } label: {
-                SwiftUI.Label("사진 편집", systemImage: "pencil")
+                SwiftUI.Label("사진 보기", systemImage: "arrow.up.left.and.arrow.down.right")
+            }
+
+            Button {
+                mainViewModel.editingPhoto = photo
+            } label: {
+                SwiftUI.Label("태그 편집", systemImage: "tag")
             }
         })
     }

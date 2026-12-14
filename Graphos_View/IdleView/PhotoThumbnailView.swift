@@ -7,6 +7,7 @@
 
 import SwiftUI
 import Photos
+import UIKit
 
 struct PhotoThumbnailView: View {
     let photo: Photo
@@ -19,7 +20,9 @@ struct PhotoThumbnailView: View {
 
     var body: some View {
         ZStack {
-            Color(.systemGray5)
+            if image == nil || contentMode == .fill {
+                Color(.systemGray5)
+            }
 
             if let image {
                 Image(uiImage: image)

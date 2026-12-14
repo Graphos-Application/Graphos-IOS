@@ -4,7 +4,8 @@
 //
 //  Created by Potatostore on 9/2/26.
 //
-//  UIScrollView 기반 핀치 줌 / 팬 / 더블탭 줌 - 아이폰 기본 사진 앱과 동일한 제스처 동작
+//  UIScrollView 기반 핀치 줌 / 팬 / 더블탭 줌 / 싱글탭 크롬 토글
+//  아이폰 기본 사진 앱과 동일한 제스처 동작
 
 import SwiftUI
 import UIKit
@@ -12,6 +13,8 @@ import UIKit
 struct ZoomableImageView: UIViewRepresentable {
     let image: UIImage
     @Binding var isZoomedIn: Bool
+    var resetZoomToken: Int = 0
+    var onSingleTap: () -> Void = {}
 
     func makeUIView(context: Context) -> UIScrollView {
         let scrollView = UIScrollView()
@@ -30,6 +33,7 @@ struct ZoomableImageView: UIViewRepresentable {
         imageView.translatesAutoresizingMaskIntoConstraints = false
         scrollView.addSubview(imageView)
         context.coordinator.imageView = imageView
+        context.coordinator.lastResetToken = resetZoomToken
 
         NSLayoutConstraint.activate([
             imageView.leadingAnchor.constraint(equalTo: scrollView.contentLayoutGuide.leadingAnchor),
@@ -47,23 +51,43 @@ struct ZoomableImageView: UIViewRepresentable {
         doubleTap.numberOfTapsRequired = 2
         scrollView.addGestureRecognizer(doubleTap)
 
+        let singleTap = UITapGestureRecognizer(
+            target: context.coordinator,
+            action: #selector(Coordinator.handleSingleTap)
+        )
+        singleTap.numberOfTapsRequired = 1
+        singleTap.require(toFail: doubleTap)
+        scrollView.addGestureRecognizer(singleTap)
+
         return scrollView
     }
 
     func updateUIView(_ scrollView: UIScrollView, context: Context) {
-        context.coordinator.imageView?.image = image
+        context.coordinator.onSingleTap = onSingleTap
+        if context.coordinator.imageView?.image !== image {
+            context.coordinator.imageView?.image = image
+        }
+        if context.coordinator.lastResetToken != resetZoomToken {
+            context.coordinator.lastResetToken = resetZoomToken
+            if scrollView.zoomScale != scrollView.minimumZoomScale {
+                scrollView.setZoomScale(scrollView.minimumZoomScale, animated: false)
+            }
+        }
     }
 
     func makeCoordinator() -> Coordinator {
-        Coordinator(isZoomedIn: $isZoomedIn)
+        Coordinator(isZoomedIn: $isZoomedIn, onSingleTap: onSingleTap)
     }
 
     final class Coordinator: NSObject, UIScrollViewDelegate {
         weak var imageView: UIImageView?
         private let isZoomedIn: Binding<Bool>
+        var onSingleTap: () -> Void
+        var lastResetToken: Int = 0
 
-        init(isZoomedIn: Binding<Bool>) {
+        init(isZoomedIn: Binding<Bool>, onSingleTap: @escaping () -> Void) {
             self.isZoomedIn = isZoomedIn
+            self.onSingleTap = onSingleTap
         }
 
         func viewForZooming(in scrollView: UIScrollView) -> UIView? {
@@ -77,14 +101,18 @@ struct ZoomableImageView: UIViewRepresentable {
             }
         }
 
+        @objc func handleSingleTap() {
+            onSingleTap()
+        }
+
         @objc func handleDoubleTap(_ gesture: UITapGestureRecognizer) {
             guard let scrollView = gesture.view as? UIScrollView else { return }
 
-            if scrollView.zoomScale > scrollView.minimumZoomScale {
+            if scrollView.zoomScale > scrollView.minimumZoomScale + 0.01 {
                 scrollView.setZoomScale(scrollView.minimumZoomScale, animated: true)
             } else {
                 let point = gesture.location(in: imageView)
-                let targetScale = scrollView.maximumZoomScale
+                let targetScale: CGFloat = 2.5
                 let width = scrollView.bounds.width / targetScale
                 let height = scrollView.bounds.height / targetScale
                 let rect = CGRect(x: point.x - width / 2, y: point.y - height / 2, width: width, height: height)

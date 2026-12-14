@@ -1,0 +1,149 @@
+name: Build iOS IPA (Unsigned for Sideload)
+
+on:
+  push:
+    branches:
+      - main
+      - "feature/**"
+  pull_request:
+    branches:
+      - main
+  workflow_dispatch:
+    inputs:
+      configuration:
+        description: "Build configuration"
+        required: false
+        default: "Release"
+        type: choice
+        options:
+          - Release
+          - Debug
+      model_variant:
+        description: "Bundle custom SigLIP 2 Core ML model from GitHub Release v1.0-models"
+        required: false
+        default: "speed_base256"
+        type: choice
+        options:
+          - none
+          - speed_base256
+          - accuracy_so400m384
+      quantize:
+        description: "Core ML weight quantization"
+        required: false
+        default: "int8"
+        type: choice
+        options:
+          - int8
+          - fp16
+
+concurrency:
+  group: ios-build-${{ github.ref }}-${{ github.event.inputs.model_variant || 'none' }}
+  cancel-in-progress: true
+
+jobs:
+  build-ipa:
+    name: Build Unsigned Graphos.ipa
+    runs-on: macos-latest
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Check Xcode environment
+        run: |
+          xcode-select -p
+          xcodebuild -version
+          xcodebuild -showsdks | grep iphoneos || true
+
+      - name: Setup Python 3.12 for Core ML conversion
+        if: ${{ github.event.inputs.model_variant && github.event.inputs.model_variant != 'none' }}
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+
+      - name: Download & convert SigLIP 2 model to Core ML (.mlpackage)
+        if: ${{ github.event.inputs.model_variant && github.event.inputs.model_variant != 'none' }}
+        env:
+          GH_TOKEN: ${{ github.token }}
+          MODEL_VARIANT: ${{ github.event.inputs.model_variant }}
+          QUANTIZE: ${{ github.event.inputs.quantize || 'int8' }}
+        run: |
+          set -e
+          python3 -m pip install --upgrade pip
+          python3 -m pip install "torch==2.7.0" "transformers==4.52.4" "coremltools>=8.2" "numpy<2" safetensors sentencepiece protobuf
+
+          ASSET_NAME="graphos_${MODEL_VARIANT}_pruned_fp16.zip"
+          echo "Downloading $ASSET_NAME from release v1.0-models ..."
+          mkdir -p /tmp/graphos_model
+          gh release download v1.0-models -p "$ASSET_NAME" -D /tmp/graphos_model
+          unzip -q "/tmp/graphos_model/$ASSET_NAME" -d /tmp/graphos_model/extracted
+
+          MODEL_DIR=$(find /tmp/graphos_model/extracted -name "config.json" -exec dirname {} \; | head -n 1)
+          echo "Found model dir: $MODEL_DIR"
+
+          python3 scripts/convert_to_coreml.py \
+            --model-dir "$MODEL_DIR" \
+            --out-dir "$PWD/Graphos_Service/CoreML" \
+            --quantize "$QUANTIZE"
+
+          echo "=== Bundled Core ML assets ==="
+          du -sh "$PWD/Graphos_Service/CoreML"/*
+          rm -rf /tmp/graphos_model
+
+      - name: Build Graphos.app (iphoneos, unsigned)
+        env:
+          BUILD_CONFIG: ${{ github.event.inputs.configuration || 'Release' }}
+        run: |
+          set -o pipefail
+          xcodebuild \
+            -project Graphos.xcodeproj \
+            -target Graphos \
+            -configuration "$BUILD_CONFIG" \
+            -sdk iphoneos \
+            SYMROOT="$PWD/build/Sym" \
+            OBJROOT="$PWD/build/Obj" \
+            CONFIGURATION_BUILD_DIR="$PWD/build/Products" \
+            DEVELOPMENT_TEAM="" \
+            CODE_SIGNING_ALLOWED=NO \
+            CODE_SIGNING_REQUIRED=NO \
+            CODE_SIGN_IDENTITY="" \
+            PROVISIONING_PROFILE_SPECIFIER="" \
+            build
+
+      - name: Package Graphos-unsigned.ipa
+        env:
+          MODEL_VARIANT: ${{ github.event.inputs.model_variant || 'none' }}
+        run: |
+          set -e
+          APP_PATH="$PWD/build/Products/Graphos.app"
+          if [ ! -d "$APP_PATH" ]; then
+            echo "Error: Graphos.app not found at $APP_PATH"
+            ls -la "$PWD/build/Products" || true
+            exit 1
+          fi
+
+          echo "=== Verify compiled Core ML models inside Graphos.app ==="
+          ls -lh "$APP_PATH" | grep -E "Graphos|mlmodelc|tokenizer" || true
+
+          rm -rf dist Graphos-unsigned.ipa
+          mkdir -p dist/Payload
+          cp -R "$APP_PATH" dist/Payload/
+          (cd dist && zip -qry ../Graphos-unsigned.ipa Payload)
+          ls -lh Graphos-unsigned.ipa
+
+      - name: Upload Graphos-unsigned.ipa artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: Graphos-${{ github.event.inputs.model_variant || 'lite' }}-ipa-${{ github.run_number }}
+          path: Graphos-unsigned.ipa
+          retention-days: 14
+
+      - name: Write install guide to job summary
+        run: |
+          {
+            echo "## Graphos iOS Build Complete"
+            echo ""
+            echo "- **Branch:** \`${{ github.ref_name }}\`"
+            echo "- **Model Variant:** \`${{ github.event.inputs.model_variant || 'none' }}\` (\`${{ github.event.inputs.quantize || 'int8' }}\`)"
+            echo "- **Artifact:** \`Graphos-${{ github.event.inputs.model_variant || 'lite' }}-ipa-${{ github.run_number }}\`"
+          } >> "$GITHUB_STEP_SUMMARY"

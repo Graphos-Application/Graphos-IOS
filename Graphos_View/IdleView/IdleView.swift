@@ -6,6 +6,7 @@
 //
 
 import SwiftUI
+import Photos
 
 // 헤더가 실제로 차지하는 높이를 측정해서 그리드 콘텐츠의 상단 여백으로 씀
 private struct HeaderHeightKey: PreferenceKey {
@@ -31,18 +32,42 @@ struct IdleView: View {
     @FocusState var isTextFieldFocused: Bool
     @State private var headerHeight: CGFloat = 0
     @State private var topSafeAreaInset: CGFloat = 0
-    private let headerFadeDistance: CGFloat = 24
+    @State private var columnCount = 3
+    private let headerFadeDistance: CGFloat = 20
 
-    private let gridSpacing: CGFloat = 2
-    private let columnCount = 3
+    // iOS 기본 사진 앱 보관함 기준 1.5pt 정사각 간격
+    private let gridSpacing: CGFloat = 1.5
 
-    private let columns = [
-        GridItem(.flexible(), spacing: 2),
-        GridItem(.flexible(), spacing: 2),
-        GridItem(.flexible(), spacing: 2),
-    ]
+    private static let monthYearFormatter: DateFormatter = {
+        let df = DateFormatter()
+        df.locale = Locale(identifier: "ko_KR")
+        df.dateFormat = "yyyy년 M월"
+        return df
+    }()
 
-    var body : some View {
+    private var columns: [GridItem] {
+        Array(repeating: GridItem(.flexible(), spacing: gridSpacing), count: columnCount)
+    }
+
+    private var subtitleText: String {
+        let photos = mainViewModel.displayPhotos
+        let count = photos.count
+        guard count > 0 else { return "사진 없음" }
+
+        let countText = "\(count.formatted())장"
+        if let oldest = photos.first?.photo.asset.creationDate,
+           let newest = photos.last?.photo.asset.creationDate {
+            let start = Self.monthYearFormatter.string(from: oldest)
+            let end = Self.monthYearFormatter.string(from: newest)
+            if start == end {
+                return "\(start) · \(countText)"
+            }
+            return "\(start) – \(end) · \(countText)"
+        }
+        return "\(count.formatted())장의 사진"
+    }
+
+    var body: some View {
         NavigationStack {
             ZStack(alignment: .top) {
                 Color(.systemBackground)
@@ -56,6 +81,14 @@ struct IdleView: View {
                             mainViewModel: mainViewModel,
                             isTextFieldFocused: $isTextFieldFocused
                         )
+                        .transition(.opacity)
+                    } else if mainViewModel.displayPhotos.isEmpty {
+                        ContentUnavailableView(
+                            "보관함에 사진이 없습니다",
+                            systemImage: "photo.on.rectangle.angled",
+                            description: Text("사진 앱에 이미지가 추가되면 자동으로 표시됩니다.")
+                        )
+                        .padding(.top, headerHeight)
                     } else {
                         photoGrid
                     }
@@ -77,11 +110,16 @@ struct IdleView: View {
             PhotoDetailView(photos: context.photos, currentIndex: context.initialIndex)
                 .environmentObject(mainViewModel)
         }
+        .sheet(item: $mainViewModel.editingPhoto) { editingPhoto in
+            LabelEditingView(photoOverride: editingPhoto)
+                .environmentObject(mainViewModel)
+                .presentationDetents([.medium, .large])
+                .presentationDragIndicator(.visible)
+        }
     }
 
-    // 아이폰 기본 사진 앱처럼 타이틀이 위치를 바꾸지 않고 고정된 채로 있다가,
-    // 사진이 그 밑으로 스크롤되어 지나가면 배경이 반투명하게 비치는 헤더.
-    // 블러에 그라데이션 마스크를 씌워서 경계선 없이 서서히 옅어지게 함
+    // 아이폰 기본 사진 앱처럼 타이틀이 고정된 채로 사진이 그 밑으로 스크롤되어 지나가며
+    // 상단 블러가 경계선 없이 서서히 옅어지는 헤더
     private var header: some View {
         let solidHeight = topSafeAreaInset + headerHeight
         let totalHeight = solidHeight + headerFadeDistance
@@ -109,29 +147,64 @@ struct IdleView: View {
     }
 
     private var titleRow: some View {
-        HStack {
-            Text("보관함")
-                .font(.largeTitle.bold())
-                .foregroundColor(.primary)
+        HStack(alignment: .center, spacing: 6) {
+            VStack(alignment: .leading, spacing: 2) {
+                Text("보관함")
+                    .font(.largeTitle.bold())
+                    .foregroundColor(.primary)
 
-            Spacer()
+                Text(subtitleText)
+                    .font(.subheadline.weight(.semibold))
+                    .foregroundColor(.secondary)
+                    .lineLimit(1)
+            }
+
+            Spacer(minLength: 8)
+
+            if !mainViewModel.displayPhotos.isEmpty {
+                Button {
+                    withAnimation(.spring(response: 0.28, dampingFraction: 0.85)) {
+                        columnCount = columnCount == 3 ? 5 : 3
+                    }
+                } label: {
+                    Image(systemName: columnCount == 3 ? "square.grid.3x3" : "square.grid.2x2")
+                        .font(.system(size: 15, weight: .semibold))
+                        .foregroundColor(.primary)
+                        .frame(width: 36, height: 36)
+                        .background(.ultraThinMaterial, in: Circle())
+                        .overlay(
+                            Circle()
+                                .strokeBorder(Color.primary.opacity(0.08), lineWidth: 0.5)
+                        )
+                        .frame(width: 40, height: 44)
+                        .contentShape(Circle())
+                }
+                .accessibilityLabel(columnCount == 3 ? "5열로 보기" : "3열로 보기")
+            }
 
             Button {
-                withAnimation(.spring(response: 0.3, dampingFraction: 0.7)) {
+                withAnimation(.easeInOut(duration: 0.22)) {
                     isSearching = true
                     isTextFieldFocused = true
                 }
             } label: {
                 Image(systemName: "magnifyingglass")
-                    .font(.system(size: 20, weight: .semibold))
-                    .foregroundColor(.blue)
-                    .frame(width: 44, height: 44)
-                    .contentShape(Rectangle())
+                    .font(.system(size: 16, weight: .semibold))
+                    .foregroundColor(.primary)
+                    .frame(width: 36, height: 36)
+                    .background(.ultraThinMaterial, in: Circle())
+                    .overlay(
+                        Circle()
+                            .strokeBorder(Color.primary.opacity(0.08), lineWidth: 0.5)
+                    )
+                    .frame(width: 40, height: 44)
+                    .contentShape(Circle())
             }
+            .accessibilityLabel("사진 검색")
         }
-        .padding(.horizontal)
-        .padding(.top, 8)
-        .padding(.bottom, 12)
+        .padding(.horizontal, 16)
+        .padding(.top, 6)
+        .padding(.bottom, 10)
         .background(
             GeometryReader { geometry in
                 Color.clear.preference(key: HeaderHeightKey.self, value: geometry.size.height)
@@ -145,23 +218,19 @@ struct IdleView: View {
             let totalSpacing = gridSpacing * CGFloat(columnCount - 1)
             let cellSide = (geometry.size.width - totalSpacing) / CGFloat(columnCount)
 
-            ScrollViewReader { proxy in
-                ScrollView {
-                    LazyVGrid(columns: columns, spacing: gridSpacing) {
-                        ForEach(mainViewModel.displayPhotos) { photo in
-                            PhotoGridCell(photo: photo, size: cellSide)
-                                .id(photo.id)
-                        }
-                    }
-                    .padding(.top, headerHeight)
-                }
-                // 사진 앱처럼 최신 사진(그리드 맨 아래)이 보이는 상태로 시작
-                .onAppear {
-                    if let lastId = mainViewModel.displayPhotos.last?.id {
-                        proxy.scrollTo(lastId, anchor: .bottom)
+            ScrollView {
+                LazyVGrid(columns: columns, spacing: gridSpacing) {
+                    ForEach(mainViewModel.displayPhotos) { photo in
+                        PhotoGridCell(photo: photo, size: cellSide)
+                            .id(photo.id)
                     }
                 }
+                .padding(.top, headerHeight)
+                .padding(.bottom, geometry.safeAreaInsets.bottom + 12)
             }
+            // iOS 사진 앱처럼 처음부터 최신 사진(맨 아래)에 고정되며,
+            // 다른 화면을 갔다 돌아와도 스크롤 위치가 튀지 않음
+            .defaultScrollAnchor(.bottom)
         }
         .ignoresSafeArea(.container, edges: .bottom)
     }

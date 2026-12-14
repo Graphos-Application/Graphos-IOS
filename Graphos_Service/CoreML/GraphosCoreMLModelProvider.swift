@@ -267,8 +267,8 @@ final class GraphosCoreMLModelProvider: @unchecked Sendable {
         if upperAscii != trimmed {
             variants.append(upperAscii)
         }
-        // 짧은 단어(12자 이하)는 학습 데이터 분포와 일치하는 "~ 사진" 변형을 함께 평균
-        if trimmed.count <= 12, !trimmed.contains("사진") {
+        // 짧은 명사 키워드(8자 이하, 공백 1개 이하)만 학습 데이터 분포와 일치하는 "~ 사진" 변형을 함께 평균
+        if trimmed.count <= 8, !trimmed.contains("사진"), trimmed.split(whereSeparator: \.isWhitespace).count <= 2 {
             variants.append("\(upperAscii) 사진")
         }
 

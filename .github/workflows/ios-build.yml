@@ -18,6 +18,27 @@ on:
         options:
           - Release
           - Debug
+      model_variant:
+        description: "Bundle custom SigLIP 2 Core ML model from GitHub Release v1.0-models"
+        required: false
+        default: "speed_base256"
+        type: choice
+        options:
+          - none
+          - speed_base256
+          - accuracy_so400m384
+      quantize:
+        description: "Core ML weight quantization"
+        required: false
+        default: "int8"
+        type: choice
+        options:
+          - int8
+          - fp16
+
+concurrency:
+  group: ios-build-${{ github.ref }}-${{ github.event.inputs.model_variant || 'none' }}
+  cancel-in-progress: true
 
 jobs:
   build-ipa:
@@ -30,11 +51,44 @@ jobs:
 
       - name: Check Xcode environment
         run: |
-          echo "=== Default Xcode ==="
           xcode-select -p
           xcodebuild -version
-          echo "=== Available iOS SDKs ==="
           xcodebuild -showsdks | grep iphoneos || true
+
+      - name: Setup Python 3.12 for Core ML conversion
+        if: ${{ github.event.inputs.model_variant && github.event.inputs.model_variant != 'none' }}
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+
+      - name: Download & convert SigLIP 2 model to Core ML (.mlpackage)
+        if: ${{ github.event.inputs.model_variant && github.event.inputs.model_variant != 'none' }}
+        env:
+          GH_TOKEN: ${{ github.token }}
+          MODEL_VARIANT: ${{ github.event.inputs.model_variant }}
+          QUANTIZE: ${{ github.event.inputs.quantize || 'int8' }}
+        run: |
+          set -e
+          python3 -m pip install --upgrade pip
+          python3 -m pip install "torch==2.7.0" "transformers==4.52.4" "coremltools>=8.2" safetensors sentencepiece protobuf numpy
+
+          ASSET_NAME="graphos_${MODEL_VARIANT}_pruned_fp16.zip"
+          echo "Downloading $ASSET_NAME from release v1.0-models ..."
+          mkdir -p /tmp/graphos_model
+          gh release download v1.0-models -p "$ASSET_NAME" -D /tmp/graphos_model
+          unzip -q "/tmp/graphos_model/$ASSET_NAME" -d /tmp/graphos_model/extracted
+
+          MODEL_DIR=$(find /tmp/graphos_model/extracted -name "config.json" -exec dirname {} \; | head -n 1)
+          echo "Found model dir: $MODEL_DIR"
+
+          python3 scripts/convert_to_coreml.py \
+            --model-dir "$MODEL_DIR" \
+            --out-dir "$PWD/Graphos_Service/CoreML" \
+            --quantize "$QUANTIZE"
+
+          echo "=== Bundled Core ML assets ==="
+          du -sh "$PWD/Graphos_Service/CoreML"/*
+          rm -rf /tmp/graphos_model
 
       - name: Build Graphos.app (iphoneos, unsigned)
         env:
@@ -57,6 +111,8 @@ jobs:
             build
 
       - name: Package Graphos-unsigned.ipa
+        env:
+          MODEL_VARIANT: ${{ github.event.inputs.model_variant || 'none' }}
         run: |
           set -e
           APP_PATH="$PWD/build/Products/Graphos.app"
@@ -65,6 +121,9 @@ jobs:
             ls -la "$PWD/build/Products" || true
             exit 1
           fi
+
+          echo "=== Verify compiled Core ML models inside Graphos.app ==="
+          ls -lh "$APP_PATH" | grep -E "Graphos|mlmodelc|tokenizer" || true
 
           rm -rf dist Graphos-unsigned.ipa
           mkdir -p dist/Payload
@@ -75,7 +134,7 @@ jobs:
       - name: Upload Graphos-unsigned.ipa artifact
         uses: actions/upload-artifact@v4
         with:
-          name: Graphos-unsigned-ipa-${{ github.run_number }}
+          name: Graphos-${{ github.event.inputs.model_variant || 'lite' }}-ipa-${{ github.run_number }}
           path: Graphos-unsigned.ipa
           retention-days: 14
 
@@ -85,14 +144,6 @@ jobs:
             echo "## Graphos iOS Build Complete"
             echo ""
             echo "- **Branch:** \`${{ github.ref_name }}\`"
-            echo "- **Commit:** \`${{ github.sha }}\`"
-            echo "- **Configuration:** \`${{ github.event.inputs.configuration || 'Release' }}\`"
-            echo "- **Artifact:** \`Graphos-unsigned-ipa-${{ github.run_number }}\` (\`Graphos-unsigned.ipa\`)"
-            echo ""
-            echo "### 무료 Apple 계정으로 iPhone 설치 방법 (Xcode 불필요)"
-            echo "1. 위 **Artifacts**에서 \`Graphos-unsigned-ipa-${{ github.run_number }}\` 압축 파일을 내려받아 \`Graphos-unsigned.ipa\`를 꺼냅니다."
-            echo "2. Windows PC 또는 Mac에 **[Sideloadly](https://sideloadly.io/)**를 설치하고 iPhone을 USB로 연결합니다."
-            echo "3. Sideloadly에 \`Graphos-unsigned.ipa\`를 드래그하고 본인 Apple ID 입력 후 **Start**를 누릅니다."
-            echo "4. 최초 1회 iPhone **설정 > 일반 > VPN 및 기기 관리**에서 본인 Apple ID 개발자 앱을 **신뢰**합니다."
-            echo "5. *(무료 계정은 7일마다 재서명이 필요하며, Sideloadly Wi-Fi 자동 갱신을 켜두면 편합니다.)*"
+            echo "- **Model Variant:** \`${{ github.event.inputs.model_variant || 'none' }}\` (\`${{ github.event.inputs.quantize || 'int8' }}\`)"
+            echo "- **Artifact:** \`Graphos-${{ github.event.inputs.model_variant || 'lite' }}-ipa-${{ github.run_number }}\`"
           } >> "$GITHUB_STEP_SUMMARY"

@@ -197,7 +197,7 @@ def main():
         print(f"\n[1/3] Loading & tracing GraphosImageEncoder ({img_sz}x{img_sz}, dim={emb_dim}) ...")
         vision_model = load_submodel_cpu(SiglipVisionModel, model_dir)
         img_wrapper = ImageEncoderWrapper(vision_model).eval()
-        dummy_img = torch.randn(1, 3, img_sz, img_sz, dtype=torch.float32)
+        dummy_img = torch.empty(1, 3, img_sz, img_sz, dtype=torch.float32).uniform_(-1.0, 1.0)
         with torch.no_grad():
             pt_img_out = img_wrapper(dummy_img).numpy()
             traced_img = torch.jit.trace(img_wrapper, dummy_img)

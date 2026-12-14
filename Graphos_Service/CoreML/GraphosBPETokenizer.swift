@@ -67,7 +67,9 @@ final class GraphosBPETokenizer: @unchecked Sendable {
     /// 3) BPE merge rank 순으로 반복 병합
     /// 4) maxLength - 1 자르기 -> <eos> 부착 -> <pad> 우측 패딩
     nonisolated func encode(_ text: String) -> [Int32] {
-        let trimmed = text.trimmingCharacters(in: .whitespacesAndNewlines)
+        let trimmed = text
+            .precomposedStringWithCanonicalMapping
+            .trimmingCharacters(in: .whitespacesAndNewlines)
         guard !trimmed.isEmpty else {
             var empty = [Int32](repeating: padId, count: maxLength)
             empty[0] = eosId

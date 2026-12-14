@@ -10,6 +10,19 @@ import Photos
 import Vision
 import UIKit
 
+private final class ContinuationGate: @unchecked Sendable {
+    private let lock = NSLock()
+    private var resumed = false
+
+    func tryAcquire() -> Bool {
+        lock.lock()
+        defer { lock.unlock() }
+        guard !resumed else { return false }
+        resumed = true
+        return true
+    }
+}
+
 enum PhotoError: Error{
     case cgImageConvertFailed
     case classificationTimedOut
@@ -58,27 +71,45 @@ extension Photo{
             PHImageManagerMaximumSize
         }
 
-        return try await withCheckedThrowingContinuation{continuation in
+        return try await withCheckedThrowingContinuation { continuation in
+            let gate = ContinuationGate()
+
             phImageManager.requestImage(
                 for: asset,
                 targetSize: targetSize,
                 contentMode: .aspectFit,
                 options: phImageOption
             ) { uiImage, info in
+                // 저해상도 임시 썸네일은 건너뛰고 고화질 원본 프레임만 임베딩 추출
+                if (info?[PHImageResultIsDegradedKey] as? Bool) == true {
+                    return
+                }
+                if (info?[PHImageCancelledKey] as? Bool) == true {
+                    if gate.tryAcquire() {
+                        continuation.resume(throwing: PhotoError.cgImageConvertFailed)
+                    }
+                    return
+                }
                 if let error = info?[PHImageErrorKey] as? Error {
-                    continuation.resume(throwing: error)
+                    if gate.tryAcquire() {
+                        continuation.resume(throwing: error)
+                    }
                     return
                 }
 
                 if let uiImage {
                     if let upright = Self.normalizedUprightCGImage(from: uiImage) {
-                        continuation.resume(returning: upright)
+                        if gate.tryAcquire() {
+                            continuation.resume(returning: upright)
+                        }
                     } else if let cgImage = uiImage.cgImage {
-                        continuation.resume(returning: cgImage)
-                    } else {
+                        if gate.tryAcquire() {
+                            continuation.resume(returning: cgImage)
+                        }
+                    } else if gate.tryAcquire() {
                         continuation.resume(throwing: PhotoError.cgImageConvertFailed)
                     }
-                } else {
+                } else if gate.tryAcquire() {
                     continuation.resume(throwing: PhotoError.cgImageConvertFailed)
                 }
             }

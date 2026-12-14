@@ -46,7 +46,8 @@ jobs:
             -target Graphos \
             -configuration "$BUILD_CONFIG" \
             -sdk iphoneos \
-            -derivedDataPath "$PWD/build/DerivedData" \
+            SYMROOT="$PWD/build/Sym" \
+            OBJROOT="$PWD/build/Obj" \
             CONFIGURATION_BUILD_DIR="$PWD/build/Products" \
             DEVELOPMENT_TEAM="" \
             CODE_SIGNING_ALLOWED=NO \

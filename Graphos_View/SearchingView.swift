@@ -196,6 +196,19 @@ struct SearchingView: View {
 
         return ScrollView {
             VStack(alignment: .leading, spacing: 24) {
+                HStack(spacing: 6) {
+                    Circle()
+                        .fill(mainViewModel.isCoreMLSearchActive ? Color.green : Color.orange)
+                        .frame(width: 7, height: 7)
+                    Text(mainViewModel.activeSearchEngineLabel)
+                        .font(.caption.weight(.medium))
+                        .foregroundColor(.secondary)
+                    Spacer()
+                }
+                .padding(.horizontal, 12)
+                .padding(.vertical, 8)
+                .background(Color(.secondarySystemBackground), in: RoundedRectangle(cornerRadius: 10, style: .continuous))
+
                 if !recentQueries.isEmpty {
                     VStack(alignment: .leading, spacing: 10) {
                         Text("최근 검색")

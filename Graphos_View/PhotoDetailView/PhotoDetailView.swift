@@ -125,6 +125,7 @@ struct PhotoDetailView: View {
                 PhotoInfoSheetView(
                     photo: currentPhoto.photo,
                     labels: currentLabels,
+                    ocrText: mainViewModel.ocrText(for: currentPhoto.id),
                     onEditTags: {
                         showPhotoInfo = false
                         Task {
@@ -360,6 +361,7 @@ struct PhotoDetailView: View {
 private struct PhotoInfoSheetView: View {
     let photo: Photo
     let labels: [String]
+    let ocrText: String
     let onEditTags: () -> Void
     @Environment(\.dismiss) private var dismiss
 
@@ -407,6 +409,16 @@ private struct PhotoInfoSheetView: View {
                     }
                 } header: {
                     Text("등록된 태그 (\(labels.count))")
+                }
+
+                if !ocrText.isEmpty {
+                    Section("인식된 텍스트 (OCR)") {
+                        Text(ocrText)
+                            .font(.subheadline)
+                            .foregroundColor(.primary)
+                            .textSelection(.enabled)
+                            .lineSpacing(4)
+                    }
                 }
             }
             .navigationTitle("정보")

@@ -22,9 +22,14 @@ struct LoadingView: View {
 
     private let permissionManager: PermissionManager = PermissionManager()
     private let appStorageManager: AppStorageManager = AppStorageManager()
+    private let photoIndexStorageManager: PhotoIndexStorageManager = PhotoIndexStorageManager()
     private let localStorageManger: LocalStorageManger = LocalStorageManger()
     private let photoToLabelService: PhotoToLabelService = PhotoToLabelService()
     private let appleIntelligenceManager: AppleIntelligenceManager = AppleIntelligenceManager()
+
+    private var isCoreMLActive: Bool {
+        GraphosCoreMLModelProvider.shared.isAvailable
+    }
 
     private var labelingProgress: Double {
         guard totalToLabel > 0 else { return 0 }
@@ -59,11 +64,13 @@ struct LoadingView: View {
                     statusBadge(systemName: "sparkles.rectangle.stack.fill")
 
                     VStack(spacing: 8) {
-                        Text("사진을 분석하는 중")
+                        Text(isCoreMLActive ? "온디바이스 AI 인덱싱 중" : "사진을 분석하는 중")
                             .font(.title3.bold())
                             .foregroundColor(.primary)
 
-                        Text("온디바이스에서 안전하게 사진을 분류하고 있어요")
+                        Text(isCoreMLActive
+                             ? "네트워크 없이 기기 안에서 사진 특징과 텍스트를 추출하고 있어요"
+                             : "온디바이스에서 안전하게 사진을 분류하고 있어요")
                             .font(.subheadline)
                             .foregroundColor(.secondary)
                             .multilineTextAlignment(.center)
@@ -210,10 +217,11 @@ struct LoadingView: View {
         }
     }
 
-    // 사진 권한 요청은 iOS가 알아서 시스템 팝업을 띄워주지만, Apple Intelligence는
-    // 앱 단위 권한이 아니라 기기 전체 설정이라 그런 팝업이 없음 - 그래서 직접 확인하고
-    // 직접 안내함. 사진 권한 다이얼로그와 겹치지 않도록 그게 끝난 뒤에 확인함
+    // 커스텀 Core ML SigLIP 2 모델이 탑재된 경우 Apple Intelligence 없이도
+    // 모든 기기(iOS 17+/A14+)에서 100% 오프라인 검색이 가능하므로 안내 팝업을 띄우지 않음.
+    // 모델 파일이 아직 없을 때만 기존 Apple Intelligence 상태를 확인함.
     private func checkAppleIntelligence() {
+        guard !isCoreMLActive else { return }
         appleIntelligenceStatus = appleIntelligenceManager.checkAvailability()
         if appleIntelligenceStatus != .available {
             showAppleIntelligenceAlert = true
@@ -223,77 +231,124 @@ struct LoadingView: View {
     @MainActor
     private func startPhotoProcessingFlow() async {
         loadingStatus = .loadingPictures
-        
+
         guard let fetchedPhotos = await fetchPhotosFromLocalStorage() else {
             mainViewModel.displayPhotos = []
+            mainViewModel.indexedRecords = [:]
             mainViewModel.appStatus = .idle
             return
         }
-        
+
         loadingStatus = .labeling
-        
+
         let activeIds = fetchedPhotos.map { $0.id }
         await appStorageManager.deleteOrphanedLabels(activatePhotoIds: activeIds)
-        
-        mainViewModel.displayPhotos = await fetchDisplayPhotos(photos: fetchedPhotos)
+        await photoIndexStorageManager.deleteOrphanedRecords(activePhotoIds: activeIds)
+
+        let result = await fetchAndIndexDisplayPhotos(photos: fetchedPhotos)
+        mainViewModel.displayPhotos = result.photos
+        mainViewModel.indexedRecords = result.records
         mainViewModel.appStatus = .idle
     }
-    
+
     private func fetchPhotosFromLocalStorage() async -> [Photo]? {
         return await localStorageManger.loadAllPhotos()
     }
-    
-    
-    private let maxConcurrentLabeling = 6
+
+    private var maxConcurrentIndexing: Int {
+        isCoreMLActive ? 3 : 6
+    }
 
     @MainActor
-    private func fetchDisplayPhotos(photos: [Photo]) async -> [DisplayPhoto]{
+    private func fetchAndIndexDisplayPhotos(
+        photos: [Photo]
+    ) async -> (photos: [DisplayPhoto], records: [String: IndexedPhotoRecord]) {
         let existingLabelsById = Dictionary(
             uniqueKeysWithValues: await appStorageManager.loadAllLabels().map { ($0.id, $0) }
         )
+        var recordsById = Dictionary(
+            uniqueKeysWithValues: await photoIndexStorageManager.loadAllRecords().map { ($0.id, $0) }
+        )
 
         var displayPhotos: [DisplayPhoto] = []
+        displayPhotos.reserveCapacity(photos.count)
 
-        for photo in photos{
+        for photo in photos {
             let label = existingLabelsById[photo.id] ?? Label(id: photo.id)
             displayPhotos.append(DisplayPhoto(photo: photo, label: label))
         }
 
-        // Vision이 사물을 하나도 못 찾아 labels가 빈 배열로 저장된 경우와, 아직
-        // 한 번도 분석하지 않은 경우를 label.labels.isEmpty만으로는 구분할 수 없어서
-        // 전자가 매 실행마다 다시 분석 대상으로 잡히는 문제가 있었음 - 저장된 Label
-        // 레코드 존재 여부로 판단해야 "분석했지만 결과 없음"과 "미분석"이 구분됨
-        let unlabeledPhotos = displayPhotos.filter { existingLabelsById[$0.id] == nil }
+        let coreMLActive = isCoreMLActive
+        let currentSignature = coreMLActive
+            ? GraphosCoreMLModelProvider.shared.modelSignature
+            : "ocr_only_v1"
+
+        // 인덱싱이 필요한 사진 선별:
+        // - Core ML 활성 시: 임베딩 레코드가 없거나 모델 버전/차원이 바뀐 사진
+        // - 폴백 모드 시: 라벨 레코드가 없거나 OCR 레코드가 없는 사진
+        let targetsToIndex: [DisplayPhoto] = displayPhotos.filter { item in
+            let existingRecord = recordsById[item.id]
+            if coreMLActive {
+                guard let existingRecord else { return true }
+                return existingRecord.modelSignature != currentSignature || existingRecord.vector.isEmpty
+            } else {
+                return existingLabelsById[item.id] == nil || existingRecord == nil
+            }
+        }
+
         let labelService = photoToLabelService
-        let storageManager = appStorageManager
+        let labelStorage = appStorageManager
+        let indexStorage = photoIndexStorageManager
 
         labeledCount = 0
-        totalToLabel = unlabeledPhotos.count
+        totalToLabel = targetsToIndex.count
 
-        await withTaskGroup(of: (id: String, labels: [String])?.self) { group in
-            var pending = unlabeledPhotos[...]
+        await withTaskGroup(of: (id: String, payload: PhotoIndexPayload, needsLegacySave: Bool)?.self) { group in
+            var pending = targetsToIndex[...]
             var inFlight = 0
 
             func startNext() {
                 guard !skipRequested, let target = pending.popFirst() else { return }
+                let needsLegacy = !coreMLActive && existingLabelsById[target.id] == nil
                 inFlight += 1
                 group.addTask {
-                    guard let labels = try? await labelService.convertPhotoToLabel(photo: target.photo) else {
+                    guard let payload = await labelService.indexPhoto(
+                        photo: target.photo,
+                        useCoreML: coreMLActive,
+                        needsLegacyLabels: needsLegacy
+                    ) else {
                         return nil
                     }
-                    return (target.id, labels)
+                    return (target.id, payload, needsLegacy)
                 }
             }
 
-            for _ in 0..<maxConcurrentLabeling { startNext() }
+            for _ in 0..<maxConcurrentIndexing { startNext() }
 
             while inFlight > 0, let result = await group.next() {
                 inFlight -= 1
                 labeledCount += 1
 
-                if let result, let index = displayPhotos.firstIndex(where: { $0.id == result.id }) {
-                    displayPhotos[index].label.labels = result.labels
-                    await storageManager.saveLabel(label: displayPhotos[index].label)
+                if let result {
+                    if result.needsLegacySave,
+                       let index = displayPhotos.firstIndex(where: { $0.id == result.id }) {
+                        displayPhotos[index].label.labels = result.payload.legacyLabels
+                        await labelStorage.saveLabel(label: displayPhotos[index].label)
+                    }
+
+                    let record = IndexedPhotoRecord(
+                        id: result.id,
+                        modelSignature: currentSignature,
+                        vector: result.payload.embedding,
+                        ocrText: result.payload.ocrText
+                    )
+                    recordsById[result.id] = record
+                    await indexStorage.upsertRecord(
+                        id: record.id,
+                        modelSignature: record.modelSignature,
+                        vector: record.vector,
+                        ocrText: record.ocrText
+                    )
                 }
 
                 if skipRequested {
@@ -305,6 +360,6 @@ struct LoadingView: View {
             }
         }
 
-        return displayPhotos
+        return (displayPhotos, recordsById)
     }
 }

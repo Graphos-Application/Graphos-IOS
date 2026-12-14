@@ -19,6 +19,13 @@ enum GraphosCoreMLError: Error {
     case missingOutputEmbedding
 }
 
+private struct GraphosTokenizerMetadataOnly: Decodable {
+    let max_length: Int?
+    let model_version: String?
+    let image_size: Int?
+    let embedding_dim: Int?
+}
+
 final class GraphosCoreMLModelProvider: @unchecked Sendable {
     static let shared = GraphosCoreMLModelProvider()
 
@@ -41,7 +48,13 @@ final class GraphosCoreMLModelProvider: @unchecked Sendable {
     ]
 
     private let loadLock = NSLock()
-    private var hasAttemptedLoad = false
+    private let inferenceLock = NSLock()
+    private var hasCheckedMetadata = false
+    private var bundleAssetsPresent = false
+    private var cachedImageURL: URL?
+    private var cachedTextURL: URL?
+    private var cachedTokenizerURL: URL?
+
     private var imageModel: MLModel?
     private var textModel: MLModel?
     private var tokenizer: GraphosBPETokenizer?
@@ -51,12 +64,21 @@ final class GraphosCoreMLModelProvider: @unchecked Sendable {
     private(set) var maxSequenceLength: Int = 64
     private(set) var modelSignature: String = "none"
 
+    /// 앱 시작 시 Core ML 가중치를 메모리에 올리지 않고 번들 파일 존재 + 경량 메타데이터만 확인 (메인 스레드 0ms)
     nonisolated var isAvailable: Bool {
-        ensureLoadedIfNeeded()
-        return imageModel != nil && textModel != nil && tokenizer != nil
+        ensureMetadataLoaded()
+        return bundleAssetsPresent
     }
 
-    private nonisolated init() {}
+    private nonisolated init() {
+        NotificationCenter.default.addObserver(
+            forName: NSNotification.Name("UIApplicationDidReceiveMemoryWarningNotification"),
+            object: nil,
+            queue: nil
+        ) { [weak self] _ in
+            self?.unloadAllModels()
+        }
+    }
 
     private nonisolated func findBundledModelURL(candidates: [String]) -> URL? {
         for name in candidates {
@@ -79,86 +101,160 @@ final class GraphosCoreMLModelProvider: @unchecked Sendable {
         return nil
     }
 
-    private nonisolated func loadMLModel(at url: URL, config: MLModelConfiguration) throws -> MLModel {
+    private nonisolated func loadMLModel(at url: URL, preferLowMemory: Bool) throws -> MLModel {
+        let compiledURL: URL
         if url.pathExtension == "mlpackage" {
-            let compiledURL = try MLModel.compileModel(at: url)
-            return try MLModel(contentsOf: compiledURL, configuration: config)
+            compiledURL = try MLModel.compileModel(at: url)
+        } else {
+            compiledURL = url
         }
-        return try MLModel(contentsOf: url, configuration: config)
+
+        let primaryConfig = MLModelConfiguration()
+        // 대형 모델(SO400M-384 등)은 GPU Metal 버퍼 중복 할당을 피해 ANE+CPU로 메모리 피크를 낮춤
+        primaryConfig.computeUnits = preferLowMemory ? .cpuAndNeuralEngine : .all
+        if let model = try? MLModel(contentsOf: compiledURL, configuration: primaryConfig) {
+            return model
+        }
+
+        let fallbackConfig = MLModelConfiguration()
+        fallbackConfig.computeUnits = .cpuOnly
+        return try MLModel(contentsOf: compiledURL, configuration: fallbackConfig)
     }
 
-    nonisolated func ensureLoadedIfNeeded() {
+    /// 경량 메타데이터만 읽어 imageSize/embeddingDim/modelSignature 초기화 (MLModel 로드 없음)
+    nonisolated func ensureMetadataLoaded() {
         loadLock.lock()
         defer { loadLock.unlock() }
 
-        guard !hasAttemptedLoad else { return }
-        hasAttemptedLoad = true
+        guard !hasCheckedMetadata else { return }
+        hasCheckedMetadata = true
 
         guard let imgURL = findBundledModelURL(candidates: imageModelCandidates),
               let txtURL = findBundledModelURL(candidates: textModelCandidates),
               let tokURL = findTokenizerURL() else {
+            bundleAssetsPresent = false
+            modelSignature = "none"
             return
         }
 
-        let config = MLModelConfiguration()
-        config.computeUnits = .all
+        cachedImageURL = imgURL
+        cachedTextURL = txtURL
+        cachedTokenizerURL = tokURL
 
-        do {
-            let loadedTok = try GraphosBPETokenizer(contentsOf: tokURL)
-            let loadedImg = try loadMLModel(at: imgURL, config: config)
-            let loadedTxt = try loadMLModel(at: txtURL, config: config)
+        var version = "siglip2"
+        if let data = try? Data(contentsOf: tokURL),
+           let meta = try? JSONDecoder().decode(GraphosTokenizerMetadataOnly.self, from: data) {
+            if let sz = meta.image_size, sz > 0 { self.imageSize = sz }
+            if let dim = meta.embedding_dim, dim > 0 { self.embeddingDim = dim }
+            if let ml = meta.max_length, ml >= 8 { self.maxSequenceLength = ml }
+            if let ver = meta.model_version, !ver.isEmpty { version = ver }
+        }
 
-            // 모델 메타데이터에서 입력 해상도(256 / 384)와 임베딩 차원(768 / 1152) 자동 판별
-            if let pixelConstraint = loadedImg.modelDescription.inputDescriptionsByName["pixel_values"]?.multiArrayConstraint,
-               pixelConstraint.shape.count >= 4 {
-                self.imageSize = pixelConstraint.shape[2].intValue
-            } else if let declared = loadedTok.declaredImageSize {
-                self.imageSize = declared
+        self.modelSignature = "\(version)_\(self.imageSize)_d\(self.embeddingDim)_r2"
+        self.bundleAssetsPresent = true
+    }
+
+    /// 이미지 인코더만 단독 로드 (텍스트 인코더가 올라와 있으면 먼저 해제해 Jetsam OOM 방지)
+    private nonisolated func ensureImageModelLoaded() throws -> MLModel {
+        ensureMetadataLoaded()
+        loadLock.lock()
+        defer { loadLock.unlock() }
+
+        if let existing = self.imageModel {
+            return existing
+        }
+        guard let imgURL = cachedImageURL else {
+            throw GraphosCoreMLError.modelNotBundled
+        }
+
+        // 상호 배타적 메모리 관리: 두 대형 인코더를 동시에 RAM에 올리지 않음
+        self.textModel = nil
+
+        let loadedImg = try loadMLModel(at: imgURL, preferLowMemory: self.imageSize >= 384)
+        if let pixelConstraint = loadedImg.modelDescription.inputDescriptionsByName["pixel_values"]?.multiArrayConstraint,
+           pixelConstraint.shape.count >= 4 {
+            self.imageSize = pixelConstraint.shape[2].intValue
+        }
+        if let outConstraint = loadedImg.modelDescription.outputDescriptionsByName["embedding"]?.multiArrayConstraint,
+           let lastDim = outConstraint.shape.last, lastDim.intValue > 0 {
+            self.embeddingDim = lastDim.intValue
+        }
+        self.imageModel = loadedImg
+        return loadedImg
+    }
+
+    /// 텍스트 인코더 + 토크나이저만 단독 로드 (이미지 인코더가 올라와 있으면 먼저 해제)
+    private nonisolated func ensureTextModelAndTokenizerLoaded() throws -> (MLModel, GraphosBPETokenizer) {
+        ensureMetadataLoaded()
+        loadLock.lock()
+        defer { loadLock.unlock() }
+
+        // 상호 배타적 메모리 관리: 검색 시점에는 이미지 인코더 메모리 즉시 회수
+        self.imageModel = nil
+
+        let loadedTok: GraphosBPETokenizer
+        if let existingTok = self.tokenizer {
+            loadedTok = existingTok
+        } else {
+            guard let tokURL = cachedTokenizerURL else {
+                throw GraphosCoreMLError.modelNotBundled
             }
+            loadedTok = try GraphosBPETokenizer(contentsOf: tokURL)
+            self.tokenizer = loadedTok
+        }
 
+        let loadedTxt: MLModel
+        if let existingTxt = self.textModel {
+            loadedTxt = existingTxt
+        } else {
+            guard let txtURL = cachedTextURL else {
+                throw GraphosCoreMLError.modelNotBundled
+            }
+            loadedTxt = try loadMLModel(at: txtURL, preferLowMemory: self.imageSize >= 384)
             if let idsConstraint = loadedTxt.modelDescription.inputDescriptionsByName["input_ids"]?.multiArrayConstraint,
                idsConstraint.shape.count >= 2 {
                 self.maxSequenceLength = idsConstraint.shape[1].intValue
-            } else {
-                self.maxSequenceLength = loadedTok.maxLength
             }
-
-            if let outConstraint = loadedImg.modelDescription.outputDescriptionsByName["embedding"]?.multiArrayConstraint,
-               let lastDim = outConstraint.shape.last, lastDim.intValue > 0 {
-                self.embeddingDim = lastDim.intValue
-            } else if let declaredDim = loadedTok.declaredEmbeddingDim {
-                self.embeddingDim = declaredDim
-            }
-
-            self.tokenizer = loadedTok
-            self.imageModel = loadedImg
             self.textModel = loadedTxt
-            self.modelSignature = "\(loadedTok.modelVersion)_\(self.imageSize)_d\(self.embeddingDim)_r2"
-        } catch {
-            self.tokenizer = nil
-            self.imageModel = nil
-            self.textModel = nil
-            self.modelSignature = "none"
         }
+
+        return (loadedTxt, loadedTok)
+    }
+
+    nonisolated func unloadImageModel() {
+        loadLock.lock()
+        self.imageModel = nil
+        loadLock.unlock()
+    }
+
+    nonisolated func unloadAllModels() {
+        loadLock.lock()
+        self.imageModel = nil
+        self.textModel = nil
+        loadLock.unlock()
     }
 
     /// CGImage -> SigLIP 2 전처리 (RGB 리사이즈 + (x/255 - 0.5)/0.5 NCHW) -> L2 정규화 임베딩
     nonisolated func encodeImage(_ cgImage: CGImage) throws -> [Float] {
-        ensureLoadedIfNeeded()
-        guard let imageModel else { throw GraphosCoreMLError.modelNotBundled }
-
+        let model = try ensureImageModelLoaded()
         let size = self.imageSize
-        let pixelArray = try makeNormalizedPixelArray(from: cgImage, size: size)
-        let provider = try MLDictionaryFeatureProvider(dictionary: [
-            "pixel_values": MLFeatureValue(multiArray: pixelArray)
-        ])
 
-        let output = try imageModel.prediction(from: provider)
-        guard let multiArray = output.featureValue(for: "embedding")?.multiArrayValue else {
-            throw GraphosCoreMLError.missingOutputEmbedding
+        inferenceLock.lock()
+        defer { inferenceLock.unlock() }
+
+        return try autoreleasepool {
+            let pixelArray = try makeNormalizedPixelArray(from: cgImage, size: size)
+            let provider = try MLDictionaryFeatureProvider(dictionary: [
+                "pixel_values": MLFeatureValue(multiArray: pixelArray)
+            ])
+
+            let output = try model.prediction(from: provider)
+            guard let multiArray = output.featureValue(for: "embedding")?.multiArrayValue else {
+                throw GraphosCoreMLError.missingOutputEmbedding
+            }
+
+            return l2Normalize(extractFloatVector(from: multiArray))
         }
-
-        return l2Normalize(extractFloatVector(from: multiArray))
     }
 
     /// 짧은 키워드/영문 소문자("3d 프린터" 등) 검색 정확도를 높이기 위한 다중 프롬프트 평균 임베딩
@@ -171,7 +267,7 @@ final class GraphosCoreMLModelProvider: @unchecked Sendable {
         if upperAscii != trimmed {
             variants.append(upperAscii)
         }
-        // 짧은 단어(10자 이하)는 학습 데이터 분포와 일치하는 "~ 사진" 변형을 함께 평균
+        // 짧은 단어(12자 이하)는 학습 데이터 분포와 일치하는 "~ 사진" 변형을 함께 평균
         if trimmed.count <= 12, !trimmed.contains("사진") {
             variants.append("\(upperAscii) 사진")
         }
@@ -194,31 +290,35 @@ final class GraphosCoreMLModelProvider: @unchecked Sendable {
 
     /// 한국어/영어 검색 문장 -> BPE 토크나이징 -> Core ML TextEncoder -> L2 정규화 임베딩
     nonisolated func encodeText(_ query: String) throws -> [Float] {
-        ensureLoadedIfNeeded()
-        guard let textModel, let tokenizer else { throw GraphosCoreMLError.modelNotBundled }
-
-        let ids = tokenizer.encode(query)
+        let (model, tok) = try ensureTextModelAndTokenizerLoaded()
         let seqLen = self.maxSequenceLength
-        let inputArray = try MLMultiArray(shape: [1, NSNumber(value: seqLen)], dataType: .int32)
-        let stride0 = inputArray.strides[0].intValue
-        let stride1 = inputArray.strides[1].intValue
-        let ptr = inputArray.dataPointer.assumingMemoryBound(to: Int32.self)
 
-        for i in 0..<seqLen {
-            let val: Int32 = i < ids.count ? ids[i] : tokenizer.padId
-            ptr[0 * stride0 + i * stride1] = val
+        inferenceLock.lock()
+        defer { inferenceLock.unlock() }
+
+        return try autoreleasepool {
+            let ids = tok.encode(query)
+            let inputArray = try MLMultiArray(shape: [1, NSNumber(value: seqLen)], dataType: .int32)
+            let stride0 = inputArray.strides[0].intValue
+            let stride1 = inputArray.strides[1].intValue
+            let ptr = inputArray.dataPointer.assumingMemoryBound(to: Int32.self)
+
+            for i in 0..<seqLen {
+                let val: Int32 = i < ids.count ? ids[i] : tok.padId
+                ptr[0 * stride0 + i * stride1] = val
+            }
+
+            let provider = try MLDictionaryFeatureProvider(dictionary: [
+                "input_ids": MLFeatureValue(multiArray: inputArray)
+            ])
+
+            let output = try model.prediction(from: provider)
+            guard let multiArray = output.featureValue(for: "embedding")?.multiArrayValue else {
+                throw GraphosCoreMLError.missingOutputEmbedding
+            }
+
+            return l2Normalize(extractFloatVector(from: multiArray))
         }
-
-        let provider = try MLDictionaryFeatureProvider(dictionary: [
-            "input_ids": MLFeatureValue(multiArray: inputArray)
-        ])
-
-        let output = try textModel.prediction(from: provider)
-        guard let multiArray = output.featureValue(for: "embedding")?.multiArrayValue else {
-            throw GraphosCoreMLError.missingOutputEmbedding
-        }
-
-        return l2Normalize(extractFloatVector(from: multiArray))
     }
 
     /// SiglipImageProcessor와 동일한 RGB 리사이즈 및 [-1, 1] 정규화 (mean=0.5, std=0.5)

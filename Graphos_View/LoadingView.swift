@@ -239,13 +239,12 @@ struct LoadingView: View {
             return
         }
 
-        loadingStatus = .labeling
-
         let activeIds = fetchedPhotos.map { $0.id }
         await appStorageManager.deleteOrphanedLabels(activatePhotoIds: activeIds)
         await photoIndexStorageManager.deleteOrphanedRecords(activePhotoIds: activeIds)
 
         let result = await fetchAndIndexDisplayPhotos(photos: fetchedPhotos)
+        GraphosCoreMLModelProvider.shared.unloadImageModel()
         mainViewModel.displayPhotos = result.photos
         mainViewModel.indexedRecords = result.records
         mainViewModel.appStatus = .idle
@@ -256,7 +255,10 @@ struct LoadingView: View {
     }
 
     private var maxConcurrentIndexing: Int {
-        isCoreMLActive ? 3 : 6
+        if isCoreMLActive {
+            return GraphosCoreMLModelProvider.shared.imageSize >= 384 ? 1 : 2
+        }
+        return 6
     }
 
     @MainActor
@@ -302,6 +304,12 @@ struct LoadingView: View {
 
         labeledCount = 0
         totalToLabel = targetsToIndex.count
+
+        guard !targetsToIndex.isEmpty else {
+            return (displayPhotos, recordsById)
+        }
+
+        loadingStatus = .labeling
 
         await withTaskGroup(of: (id: String, payload: PhotoIndexPayload, needsLegacySave: Bool)?.self) { group in
             var pending = targetsToIndex[...]

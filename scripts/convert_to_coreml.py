@@ -16,7 +16,7 @@ import numpy as np
 import torch
 import torch.nn as nn
 import torch.nn.functional as F
-from transformers import AutoModel
+from transformers import AutoConfig, SiglipTextModel, SiglipVisionModel
 
 
 class CoreMLFriendlyMHA(nn.Module):
@@ -69,9 +69,10 @@ class ImageEncoderWrapper(nn.Module):
     def __init__(self, vision_model):
         super().__init__()
         self.vision_model = vision_model
-        if hasattr(vision_model, "head") and hasattr(vision_model.head, "attention"):
-            if isinstance(vision_model.head.attention, nn.MultiheadAttention):
-                vision_model.head.attention = CoreMLFriendlyMHA(vision_model.head.attention)
+        inner = getattr(vision_model, "vision_model", vision_model)
+        if hasattr(inner, "head") and hasattr(inner.head, "attention"):
+            if isinstance(inner.head.attention, nn.MultiheadAttention):
+                inner.head.attention = CoreMLFriendlyMHA(inner.head.attention)
 
     def forward(self, pixel_values: torch.Tensor) -> torch.Tensor:
         out = self.vision_model(pixel_values=pixel_values)
@@ -90,12 +91,12 @@ class TextEncoderWrapper(nn.Module):
         return F.normalize(feats, dim=-1)
 
 
-def load_siglip_cpu(model_dir: Path):
+def load_submodel_cpu(cls, model_dir: Path):
     kwargs = {"attn_implementation": "eager", "low_cpu_mem_usage": True}
     try:
-        return AutoModel.from_pretrained(model_dir, dtype=torch.float32, **kwargs).eval()
+        return cls.from_pretrained(model_dir, dtype=torch.float32, **kwargs).eval()
     except TypeError:
-        return AutoModel.from_pretrained(model_dir, torch_dtype=torch.float32, **kwargs).eval()
+        return cls.from_pretrained(model_dir, torch_dtype=torch.float32, **kwargs).eval()
 
 
 def build_swift_tokenizer_json(
@@ -178,6 +179,7 @@ def main():
     ap.add_argument("--out-dir", required=True)
     ap.add_argument("--quantize", choices=["fp16", "int8", "palettize6"], default="int8")
     ap.add_argument("--min-ios", choices=["17", "18"], default="17")
+    ap.add_argument("--part", choices=["all", "vision", "text"], default="all")
     ap.add_argument("--trace-only", action="store_true", help="Only verify PyTorch JIT tracing (no coremltools)")
     args = ap.parse_args()
 
@@ -185,91 +187,102 @@ def main():
     out_dir = Path(args.out_dir)
     out_dir.mkdir(parents=True, exist_ok=True)
 
-    print(f"Loading model from {model_dir} ...")
-    model = load_siglip_cpu(model_dir)
-    img_sz = int(model.config.vision_config.image_size)
-    emb_dim = int(model.config.text_config.hidden_size)
+    cfg = AutoConfig.from_pretrained(model_dir)
+    img_sz = int(cfg.vision_config.image_size)
+    emb_dim = int(cfg.text_config.hidden_size)
     max_len = 64
 
-    # 1) Image Encoder (free text_model weights not needed yet after trace, or separate scopes)
-    print(f"\n[1/3] Tracing GraphosImageEncoder ({img_sz}x{img_sz}, dim={emb_dim}) ...")
-    img_wrapper = ImageEncoderWrapper(model.vision_model).eval()
-    dummy_img = torch.randn(1, 3, img_sz, img_sz, dtype=torch.float32)
-    with torch.no_grad():
-        pt_img_out = img_wrapper(dummy_img).numpy()
-        traced_img = torch.jit.trace(img_wrapper, dummy_img)
-    print(f"   Image trace OK | output shape={pt_img_out.shape}")
+    # 1) Image Encoder (loaded standalone for low peak RAM)
+    if args.part in ("all", "vision"):
+        print(f"\n[1/3] Loading & tracing GraphosImageEncoder ({img_sz}x{img_sz}, dim={emb_dim}) ...")
+        vision_model = load_submodel_cpu(SiglipVisionModel, model_dir)
+        img_wrapper = ImageEncoderWrapper(vision_model).eval()
+        dummy_img = torch.randn(1, 3, img_sz, img_sz, dtype=torch.float32)
+        with torch.no_grad():
+            pt_img_out = img_wrapper(dummy_img).numpy()
+            traced_img = torch.jit.trace(img_wrapper, dummy_img)
+        del img_wrapper, vision_model
+        gc.collect()
+        print(f"   Image trace OK | output shape={pt_img_out.shape}")
 
-    if not args.trace_only:
-        import coremltools as ct
+        if not args.trace_only:
+            import coremltools as ct
 
-        ios_target = ct.target.iOS17 if args.min_ios == "17" else ct.target.iOS18
-        ml_img = ct.convert(
-            traced_img,
-            inputs=[ct.TensorType(name="pixel_values", shape=(1, 3, img_sz, img_sz), dtype=np.float32)],
-            outputs=[ct.TensorType(name="embedding")],
-            compute_precision=ct.precision.FLOAT16,
-            minimum_deployment_target=ios_target,
-            convert_to="mlprogram",
+            ios_target = ct.target.iOS17 if args.min_ios == "17" else ct.target.iOS18
+            ml_img = ct.convert(
+                traced_img,
+                inputs=[ct.TensorType(name="pixel_values", shape=(1, 3, img_sz, img_sz), dtype=np.float32)],
+                outputs=[ct.TensorType(name="embedding")],
+                compute_precision=ct.precision.FLOAT16,
+                minimum_deployment_target=ios_target,
+                convert_to="mlprogram",
+            )
+            del traced_img
+            gc.collect()
+            ml_img = quantize_mlmodel(ml_img, args.quantize)
+            img_out_path = out_dir / "GraphosImageEncoder.mlpackage"
+            if img_out_path.exists():
+                shutil.rmtree(img_out_path)
+            ml_img.save(str(img_out_path))
+            cm_img_out = ml_img.predict({"pixel_values": dummy_img.numpy()})["embedding"]
+            img_cos = float(np.sum(pt_img_out * cm_img_out) / (np.linalg.norm(pt_img_out) * np.linalg.norm(cm_img_out)))
+            print(f"   Saved -> {img_out_path} | PyTorch vs CoreML cosine sim = {img_cos:.6f}")
+            del ml_img
+        else:
+            del traced_img
+        gc.collect()
+
+    # 2) Text Encoder (loaded standalone for low peak RAM)
+    if args.part in ("all", "text"):
+        print(f"\n[2/3] Loading & tracing GraphosTextEncoder (seq_len={max_len}, dim={emb_dim}) ...")
+        text_model = load_submodel_cpu(SiglipTextModel, model_dir)
+        txt_wrapper = TextEncoderWrapper(text_model).eval()
+        dummy_ids = torch.ones((1, max_len), dtype=torch.int32)
+        with torch.no_grad():
+            pt_txt_out = txt_wrapper(dummy_ids).numpy()
+            traced_txt = torch.jit.trace(txt_wrapper, dummy_ids)
+        del txt_wrapper, text_model
+        gc.collect()
+        print(f"   Text trace OK | output shape={pt_txt_out.shape}")
+
+        if not args.trace_only:
+            import coremltools as ct
+
+            ios_target = ct.target.iOS17 if args.min_ios == "17" else ct.target.iOS18
+            ml_txt = ct.convert(
+                traced_txt,
+                inputs=[ct.TensorType(name="input_ids", shape=(1, max_len), dtype=np.int32)],
+                outputs=[ct.TensorType(name="embedding")],
+                compute_precision=ct.precision.FLOAT16,
+                minimum_deployment_target=ios_target,
+                convert_to="mlprogram",
+            )
+            del traced_txt
+            gc.collect()
+            ml_txt = quantize_mlmodel(ml_txt, args.quantize)
+            txt_out_path = out_dir / "GraphosTextEncoder.mlpackage"
+            if txt_out_path.exists():
+                shutil.rmtree(txt_out_path)
+            ml_txt.save(str(txt_out_path))
+            cm_txt_out = ml_txt.predict({"input_ids": dummy_ids.numpy()})["embedding"]
+            txt_cos = float(np.sum(pt_txt_out * cm_txt_out) / (np.linalg.norm(pt_txt_out) * np.linalg.norm(cm_txt_out)))
+            print(f"   Saved -> {txt_out_path} | PyTorch vs CoreML cosine sim = {txt_cos:.6f}")
+            del ml_txt
+        else:
+            del traced_txt
+        gc.collect()
+
+        # 3) Swift Tokenizer JSON
+        build_swift_tokenizer_json(
+            model_dir=model_dir,
+            out_path=out_dir / "graphos_tokenizer.json",
+            max_length=max_len,
+            image_size=img_sz,
+            embedding_dim=emb_dim,
+            model_version=f"{model_dir.name}_{args.quantize}",
         )
-        ml_img = quantize_mlmodel(ml_img, args.quantize)
-        img_out_path = out_dir / "GraphosImageEncoder.mlpackage"
-        if img_out_path.exists():
-            shutil.rmtree(img_out_path)
-        ml_img.save(str(img_out_path))
-        cm_img_out = ml_img.predict({"pixel_values": dummy_img.numpy()})["embedding"]
-        img_cos = float(np.sum(pt_img_out * cm_img_out) / (np.linalg.norm(pt_img_out) * np.linalg.norm(cm_img_out)))
-        print(f"   Saved -> {img_out_path} | PyTorch vs CoreML cosine sim = {img_cos:.6f}")
-        del ml_img
-    del traced_img, img_wrapper
-    # Release vision weights before tracing text encoder to minimize peak RAM
-    model.vision_model = None
-    gc.collect()
 
-    # 2) Text Encoder
-    print(f"\n[2/3] Tracing GraphosTextEncoder (seq_len={max_len}, dim={emb_dim}) ...")
-    txt_wrapper = TextEncoderWrapper(model.text_model).eval()
-    dummy_ids = torch.ones((1, max_len), dtype=torch.int32)
-    with torch.no_grad():
-        pt_txt_out = txt_wrapper(dummy_ids).numpy()
-        traced_txt = torch.jit.trace(txt_wrapper, dummy_ids)
-    print(f"   Text trace OK | output shape={pt_txt_out.shape}")
-
-    if not args.trace_only:
-        import coremltools as ct
-
-        ios_target = ct.target.iOS17 if args.min_ios == "17" else ct.target.iOS18
-        ml_txt = ct.convert(
-            traced_txt,
-            inputs=[ct.TensorType(name="input_ids", shape=(1, max_len), dtype=np.int32)],
-            outputs=[ct.TensorType(name="embedding")],
-            compute_precision=ct.precision.FLOAT16,
-            minimum_deployment_target=ios_target,
-            convert_to="mlprogram",
-        )
-        ml_txt = quantize_mlmodel(ml_txt, args.quantize)
-        txt_out_path = out_dir / "GraphosTextEncoder.mlpackage"
-        if txt_out_path.exists():
-            shutil.rmtree(txt_out_path)
-        ml_txt.save(str(txt_out_path))
-        cm_txt_out = ml_txt.predict({"input_ids": dummy_ids.numpy()})["embedding"]
-        txt_cos = float(np.sum(pt_txt_out * cm_txt_out) / (np.linalg.norm(pt_txt_out) * np.linalg.norm(cm_txt_out)))
-        print(f"   Saved -> {txt_out_path} | PyTorch vs CoreML cosine sim = {txt_cos:.6f}")
-        del ml_txt
-    del traced_txt, txt_wrapper, model
-    gc.collect()
-
-    # 3) Swift Tokenizer JSON
-    build_swift_tokenizer_json(
-        model_dir=model_dir,
-        out_path=out_dir / "graphos_tokenizer.json",
-        max_length=max_len,
-        image_size=img_sz,
-        embedding_dim=emb_dim,
-        model_version=f"{model_dir.name}_{args.quantize}",
-    )
-
-    print("\n=== COREML CONVERSION COMPLETE ===")
+    print(f"\n=== COREML CONVERSION ({args.part}) COMPLETE ===")
 
 
 if __name__ == "__main__":

@@ -274,11 +274,12 @@ def main():
             import coremltools as ct
 
             ios_target = ct.target.iOS18 if (args.min_ios == "18" or args.quantize == "int8_block") else ct.target.iOS17
+            txt_compute = ct.precision.FLOAT32 if img_sz >= 384 else ct.precision.FLOAT16
             ml_txt = ct.convert(
                 traced_txt,
                 inputs=[ct.TensorType(name="input_ids", shape=(1, max_len), dtype=np.int32)],
                 outputs=[ct.TensorType(name="embedding")],
-                compute_precision=ct.precision.FLOAT16,
+                compute_precision=txt_compute,
                 minimum_deployment_target=ios_target,
                 convert_to="mlprogram",
             )

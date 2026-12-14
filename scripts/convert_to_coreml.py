@@ -228,20 +228,13 @@ def main():
             import coremltools as ct
 
             ios_target = ct.target.iOS18 if (args.min_ios == "18" or args.quantize == "int8_block") else ct.target.iOS17
-            # Keep heavy MatMul/Conv on FP16 (ANE fast path), but keep numerically sensitive ops
-            # (LayerNorm, Softmax, Reduce, GELU, Div, Sqrt) in FP32 just like PyTorch AMP!
-            fp32_sensitive_ops = {
-                "layer_norm", "softmax", "reduce_mean", "reduce_sum", "reduce_l2_norm",
-                "real_div", "rsqrt", "sqrt", "pow", "gelu", "erf", "tanh",
-            }
-            mixed_compute_precision = ct.transform.FP16ComputePrecision(
-                op_selector=lambda op: op.op_type not in fp32_sensitive_ops
-            )
+            # 27-layer SO400M-384 ViT drifts to ~0.974 in FP16 compute; test pure FLOAT32 compute with INT8 weights
+            img_compute = ct.precision.FLOAT32 if img_sz >= 384 else ct.precision.FLOAT16
             ml_img = ct.convert(
                 traced_img,
                 inputs=[ct.TensorType(name="pixel_values", shape=(1, 3, img_sz, img_sz), dtype=np.float32)],
                 outputs=[ct.TensorType(name="embedding")],
-                compute_precision=mixed_compute_precision,
+                compute_precision=img_compute,
                 minimum_deployment_target=ios_target,
                 convert_to="mlprogram",
             )

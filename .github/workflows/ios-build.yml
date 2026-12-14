@@ -70,7 +70,7 @@ jobs:
         run: |
           set -e
           python3 -m pip install --upgrade pip
-          python3 -m pip install "torch==2.7.0" "transformers==4.52.4" "coremltools>=8.2" safetensors sentencepiece protobuf numpy
+          python3 -m pip install "torch==2.7.0" "transformers==4.52.4" "coremltools>=8.2" "numpy<2" safetensors sentencepiece protobuf
 
           ASSET_NAME="graphos_${MODEL_VARIANT}_pruned_fp16.zip"
           echo "Downloading $ASSET_NAME from release v1.0-models ..."

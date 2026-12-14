@@ -19,10 +19,59 @@ import torch.nn.functional as F
 from transformers import AutoModel
 
 
+class CoreMLFriendlyMHA(nn.Module):
+    """Drop-in replacement for nn.MultiheadAttention in SiglipMultiheadAttentionPoolingHead.
+    Avoids PyTorch F.multi_head_attention_forward dynamic int casts that trip coremltools MIL."""
+
+    def __init__(self, mha: nn.MultiheadAttention):
+        super().__init__()
+        self.embed_dim = mha.embed_dim
+        self.num_heads = mha.num_heads
+        self.head_dim = self.embed_dim // self.num_heads
+        self.scale = self.head_dim ** -0.5
+
+        w = mha.in_proj_weight.detach().clone()
+        b = mha.in_proj_bias.detach().clone() if mha.in_proj_bias is not None else None
+        wq, wk, wv = w.chunk(3, dim=0)
+        bq, bk, bv = b.chunk(3, dim=0) if b is not None else (None, None, None)
+
+        self.q_proj = nn.Linear(self.embed_dim, self.embed_dim, bias=(bq is not None))
+        self.k_proj = nn.Linear(self.embed_dim, self.embed_dim, bias=(bk is not None))
+        self.v_proj = nn.Linear(self.embed_dim, self.embed_dim, bias=(bv is not None))
+        self.out_proj = nn.Linear(self.embed_dim, self.embed_dim, bias=(mha.out_proj.bias is not None))
+
+        with torch.no_grad():
+            self.q_proj.weight.copy_(wq)
+            self.k_proj.weight.copy_(wk)
+            self.v_proj.weight.copy_(wv)
+            if bq is not None:
+                self.q_proj.bias.copy_(bq)
+                self.k_proj.bias.copy_(bk)
+                self.v_proj.bias.copy_(bv)
+            self.out_proj.weight.copy_(mha.out_proj.weight.detach())
+            if mha.out_proj.bias is not None:
+                self.out_proj.bias.copy_(mha.out_proj.bias.detach())
+
+    def forward(self, query, key, value, need_weights: bool = False, **kwargs):
+        # SiglipMultiheadAttentionPoolingHead passes batch_first=True tensors: [B, L, D]
+        bsz, q_len, _ = query.shape
+        k_len = key.shape[1]
+        q = self.q_proj(query).view(bsz, q_len, self.num_heads, self.head_dim).transpose(1, 2)
+        k = self.k_proj(key).view(bsz, k_len, self.num_heads, self.head_dim).transpose(1, 2)
+        v = self.v_proj(value).view(bsz, k_len, self.num_heads, self.head_dim).transpose(1, 2)
+        attn = torch.softmax(torch.matmul(q, k.transpose(-2, -1)) * self.scale, dim=-1)
+        out = torch.matmul(attn, v).transpose(1, 2).contiguous().view(bsz, q_len, self.embed_dim)
+        out = self.out_proj(out)
+        return out, None
+
+
 class ImageEncoderWrapper(nn.Module):
     def __init__(self, vision_model):
         super().__init__()
         self.vision_model = vision_model
+        if hasattr(vision_model, "head") and hasattr(vision_model.head, "attention"):
+            if isinstance(vision_model.head.attention, nn.MultiheadAttention):
+                vision_model.head.attention = CoreMLFriendlyMHA(vision_model.head.attention)
 
     def forward(self, pixel_values: torch.Tensor) -> torch.Tensor:
         out = self.vision_model(pixel_values=pixel_values)

@@ -1,4 +1,5 @@
 import SwiftUI
+import UIKit
 
 struct SearchingView: View {
     @Binding var isSearching: Bool
@@ -7,96 +8,153 @@ struct SearchingView: View {
     @ObservedObject var mainViewModel: MainViewModel
 
     @FocusState.Binding var isTextFieldFocused: Bool
+    @State private var recentQueries: [String] = []
+    @State private var activeQuery: String = ""
 
-    private let columns = [
-        GridItem(.flexible(), spacing: 1),
-        GridItem(.flexible(), spacing: 1),
-        GridItem(.flexible(), spacing: 1),
-    ]
-    private let gridSpacing: CGFloat = 2
+    // IdleView와 동일한 1.5pt 정사각 3열 간격으로 통일
+    private let gridSpacing: CGFloat = 1.5
     private let columnCount = 3
+
+    private var columns: [GridItem] {
+        Array(repeating: GridItem(.flexible(), spacing: gridSpacing), count: columnCount)
+    }
+
+    private let suggestedCategories: [(title: String, icon: String)] = [
+        ("강아지", "pawprint.fill"),
+        ("고양이", "cat.fill"),
+        ("바다 노을", "sun.horizon.fill"),
+        ("음식", "fork.knife"),
+        ("커피", "cup.and.saucer.fill"),
+        ("영수증", "doc.text.fill"),
+        ("밤거리", "moon.stars.fill"),
+        ("풍경", "mountain.2.fill")
+    ]
 
     var body: some View {
         VStack(spacing: 0) {
             searchBar
+            Divider()
+                .opacity(0.35)
             resultsContent
         }
         .background(Color(.systemBackground))
+        .task {
+            recentQueries = await mainViewModel.loadRecentSearchPrompts()
+        }
     }
 
     private var searchBar: some View {
-        HStack {
-            HStack {
+        HStack(spacing: 10) {
+            HStack(spacing: 6) {
                 Image(systemName: "magnifyingglass")
+                    .font(.system(size: 15, weight: .medium))
                     .foregroundColor(.secondary)
 
-                TextField("어떤 사진을 찾으시나요?", text: $searchQuery)
+                TextField("사진, 사물, 장소, 텍스트 검색", text: $searchQuery)
                     .focused($isTextFieldFocused)
                     .submitLabel(.search)
                     .foregroundColor(.primary)
                     .onSubmit {
-                        Task {
-                            await mainViewModel.searchPhotos(prompt: searchQuery)
-                        }
-                        Task{
-                            await mainViewModel.saveSearchLog(searchPrompt: searchQuery, searchDate: Date())
-                        }
+                        submitSearch(searchQuery)
                     }
 
                 if !searchQuery.isEmpty {
                     Button {
                         searchQuery = ""
+                        activeQuery = ""
                         mainViewModel.resetSearch()
                     } label: {
                         Image(systemName: "xmark.circle.fill")
+                            .font(.system(size: 16))
                             .foregroundColor(.secondary)
                     }
+                    .accessibilityLabel("검색어 지우기")
                 }
             }
-            .padding(8)
-            .background(Color(.systemGray6))
-            .cornerRadius(10)
+            .padding(.horizontal, 12)
+            .padding(.vertical, 9)
+            .background(Color(.secondarySystemBackground), in: RoundedRectangle(cornerRadius: 12, style: .continuous))
 
             Button("취소") {
                 withAnimation(.easeOut(duration: 0.2)) {
                     isSearching = false
                     searchQuery = ""
-                    isTextFieldFocused = false // 키보드 내림
+                    activeQuery = ""
+                    isTextFieldFocused = false
                     mainViewModel.resetSearch()
                 }
             }
-            .foregroundColor(.blue)
+            .font(.body)
+            .foregroundColor(.accentColor)
         }
-        .padding()
+        .padding(.horizontal, 16)
+        .padding(.top, 8)
+        .padding(.bottom, 10)
+        .background(.ultraThinMaterial)
+    }
+
+    private func submitSearch(_ query: String) {
+        let trimmed = query.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmed.isEmpty else { return }
+        activeQuery = trimmed
+        isTextFieldFocused = false
+        Task {
+            await mainViewModel.searchPhotos(prompt: trimmed)
+        }
+        Task {
+            await mainViewModel.saveSearchLog(searchPrompt: trimmed, searchDate: Date())
+            recentQueries = await mainViewModel.loadRecentSearchPrompts()
+        }
     }
 
     @ViewBuilder
     private var resultsContent: some View {
         if mainViewModel.isSearching {
             Spacer()
-            ProgressView()
+            VStack(spacing: 10) {
+                ProgressView()
+                Text("사진을 찾는 중...")
+                    .font(.subheadline)
+                    .foregroundColor(.secondary)
+            }
             Spacer()
         } else if let results = mainViewModel.searchingPhotos {
             if results.isEmpty {
                 Spacer()
                 if let status = mainViewModel.searchUnavailableStatus {
-                    VStack(spacing: 8) {
+                    VStack(spacing: 12) {
                         Image(systemName: "apple.intelligence")
-                            .font(.largeTitle)
-                            .foregroundColor(.gray)
+                            .font(.system(size: 38))
+                            .foregroundColor(.secondary)
                         Text(status.unavailableMessage)
+                            .font(.subheadline)
                             .multilineTextAlignment(.center)
-                            .foregroundColor(.gray)
+                            .foregroundColor(.secondary)
                             .padding(.horizontal, 32)
+                            .lineSpacing(3)
+
+                        if status == .notEnabled {
+                            Button {
+                                if let url = URL(string: UIApplication.openSettingsURLString) {
+                                    UIApplication.shared.open(url)
+                                }
+                            } label: {
+                                Text("설정으로 이동")
+                                    .font(.subheadline.weight(.semibold))
+                                    .foregroundColor(.white)
+                                    .padding(.horizontal, 20)
+                                    .padding(.vertical, 10)
+                                    .background(Color.accentColor, in: Capsule())
+                            }
+                            .padding(.top, 4)
+                        }
                     }
                 } else {
-                    VStack(spacing: 8) {
-                        Image(systemName: "photo.on.rectangle.angled")
-                            .font(.largeTitle)
-                            .foregroundColor(.gray)
-                        Text("검색 결과가 없습니다")
-                            .foregroundColor(.gray)
-                    }
+                    ContentUnavailableView(
+                        "검색 결과가 없습니다",
+                        systemImage: "photo.on.rectangle.angled",
+                        description: Text("다른 단어나 분위기로 검색해 보세요.")
+                    )
                 }
                 Spacer()
             } else {
@@ -105,17 +163,145 @@ struct SearchingView: View {
                     let cellSide = (geometry.size.width - totalSpacing) / CGFloat(columnCount)
 
                     ScrollView {
+                        HStack {
+                            Text(activeQuery.isEmpty
+                                 ? "검색 결과 \(results.count.formatted())장"
+                                 : "‘\(activeQuery)’ 검색 결과 \(results.count.formatted())장")
+                                .font(.subheadline.weight(.semibold))
+                                .foregroundColor(.secondary)
+                                .lineLimit(1)
+                            Spacer()
+                        }
+                        .padding(.horizontal, 16)
+                        .padding(.vertical, 10)
+
                         LazyVGrid(columns: columns, spacing: gridSpacing) {
                             ForEach(results) { photo in
                                 PhotoGridCell(photo: photo, size: cellSide)
                             }
                         }
+                        .padding(.bottom, geometry.safeAreaInsets.bottom + 12)
                     }
+                    .scrollDismissesKeyboard(.interactively)
                 }
                 .ignoresSafeArea(.container, edges: .bottom)
             }
         } else {
-            Spacer()
+            discoveryHome
         }
+    }
+
+    private var discoveryHome: some View {
+        let topTags = mainViewModel.topLibraryTags(limit: 10)
+
+        return ScrollView {
+            VStack(alignment: .leading, spacing: 24) {
+                if !recentQueries.isEmpty {
+                    VStack(alignment: .leading, spacing: 10) {
+                        Text("최근 검색")
+                            .font(.subheadline.weight(.semibold))
+                            .foregroundColor(.secondary)
+
+                        ScrollView(.horizontal, showsIndicators: false) {
+                            HStack(spacing: 8) {
+                                ForEach(recentQueries, id: \.self) { query in
+                                    Button {
+                                        searchQuery = query
+                                        submitSearch(query)
+                                    } label: {
+                                        HStack(spacing: 5) {
+                                            Image(systemName: "clock.arrow.circlepath")
+                                                .font(.caption)
+                                                .foregroundColor(.secondary)
+                                            Text(query)
+                                                .font(.subheadline)
+                                                .foregroundColor(.primary)
+                                        }
+                                        .padding(.horizontal, 12)
+                                        .padding(.vertical, 7)
+                                        .background(Color(.secondarySystemBackground), in: Capsule())
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+
+                VStack(alignment: .leading, spacing: 10) {
+                    Text("추천 검색")
+                        .font(.subheadline.weight(.semibold))
+                        .foregroundColor(.secondary)
+
+                    LazyVGrid(
+                        columns: [GridItem(.flexible(), spacing: 10), GridItem(.flexible(), spacing: 10)],
+                        spacing: 10
+                    ) {
+                        ForEach(suggestedCategories, id: \.title) { item in
+                            Button {
+                                searchQuery = item.title
+                                submitSearch(item.title)
+                            } label: {
+                                HStack(spacing: 10) {
+                                    Image(systemName: item.icon)
+                                        .font(.system(size: 14, weight: .semibold))
+                                        .foregroundColor(.accentColor)
+                                        .frame(width: 28, height: 28)
+                                        .background(Color.accentColor.opacity(0.12), in: Circle())
+
+                                    Text(item.title)
+                                        .font(.subheadline.weight(.medium))
+                                        .foregroundColor(.primary)
+                                        .lineLimit(1)
+
+                                    Spacer()
+                                }
+                                .padding(.horizontal, 12)
+                                .padding(.vertical, 10)
+                                .background(
+                                    Color(.secondarySystemBackground),
+                                    in: RoundedRectangle(cornerRadius: 12, style: .continuous)
+                                )
+                            }
+                        }
+                    }
+                }
+
+                if !topTags.isEmpty {
+                    VStack(alignment: .leading, spacing: 10) {
+                        Text("보관함 인기 태그")
+                            .font(.subheadline.weight(.semibold))
+                            .foregroundColor(.secondary)
+
+                        ScrollView(.horizontal, showsIndicators: false) {
+                            HStack(spacing: 8) {
+                                ForEach(topTags, id: \.tag) { entry in
+                                    Button {
+                                        searchQuery = entry.tag
+                                        submitSearch(entry.tag)
+                                    } label: {
+                                        HStack(spacing: 5) {
+                                            Text("#\(entry.tag)")
+                                                .font(.subheadline.weight(.medium))
+                                                .foregroundColor(.primary)
+                                            Text("\(entry.count)")
+                                                .font(.caption.weight(.semibold))
+                                                .monospacedDigit()
+                                                .foregroundColor(.secondary)
+                                        }
+                                        .padding(.horizontal, 12)
+                                        .padding(.vertical, 7)
+                                        .background(Color(.tertiarySystemFill), in: Capsule())
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+            .padding(.horizontal, 16)
+            .padding(.top, 16)
+            .padding(.bottom, 24)
+        }
+        .scrollDismissesKeyboard(.interactively)
     }
 }

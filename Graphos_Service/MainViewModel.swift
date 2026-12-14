@@ -45,10 +45,54 @@ class MainViewModel: ObservableObject {
         photoDetailContext = PhotoDetailContext(photos: photos, initialIndex: index)
     }
 
+    func liveLabels(for photoId: String) -> [String]? {
+        displayPhotos.first(where: { $0.id == photoId })?.label.labels
+    }
+
+    func topLibraryTags(limit: Int = 10) -> [(tag: String, count: Int)] {
+        var counts: [String: Int] = [:]
+        for photo in displayPhotos {
+            for raw in photo.label.labels {
+                let tag = raw.trimmingCharacters(in: .whitespacesAndNewlines)
+                guard !tag.isEmpty else { continue }
+                counts[tag, default: 0] += 1
+            }
+        }
+        return counts
+            .sorted { lhs, rhs in
+                if lhs.value != rhs.value { return lhs.value > rhs.value }
+                return lhs.key < rhs.key
+            }
+            .prefix(limit)
+            .map { (tag: $0.key, count: $0.value) }
+    }
+
+    func loadRecentSearchPrompts(limit: Int = 8) async -> [String] {
+        let logs = await searchLogManager.loadAllSearchLogs()
+        var seen: Set<String> = []
+        var recent: [String] = []
+        for log in logs.reversed() {
+            let prompt = log.searchPrompt.trimmingCharacters(in: .whitespacesAndNewlines)
+            guard !prompt.isEmpty, seen.insert(prompt).inserted else { continue }
+            recent.append(prompt)
+            if recent.count >= limit { break }
+        }
+        return recent
+    }
+
     // 사진 앱에서 이미 삭제된 사진은 목록과 저장된 라벨에서 함께 제거
     func removePhoto(id: String) async {
         displayPhotos.removeAll { $0.id == id }
         searchingPhotos?.removeAll { $0.id == id }
+        if let context = photoDetailContext {
+            let remaining = context.photos.filter { $0.id != id }
+            if remaining.isEmpty {
+                photoDetailContext = nil
+            } else if remaining.count != context.photos.count {
+                let clampedIndex = min(context.initialIndex, remaining.count - 1)
+                photoDetailContext = PhotoDetailContext(photos: remaining, initialIndex: clampedIndex)
+            }
+        }
 
         await appStorageManager.deleteLabels(id: id)
     }
@@ -125,18 +169,31 @@ class MainViewModel: ObservableObject {
         }
     }
 
-    func saveEditingPhotoLabels(_ labels: [String]) async {
-        guard let editingPhoto = self.editingPhoto else { return }
+    func savePhotoLabels(id: String, labels: [String]) async {
+        await appStorageManager.updateLabels(id: id, labels: labels)
 
-        await appStorageManager.updateLabels(id: editingPhoto.id, labels: labels)
-
-        if let index = displayPhotos.firstIndex(where: { $0.id == editingPhoto.id }) {
+        if let index = displayPhotos.firstIndex(where: { $0.id == id }) {
             var updatedPhoto = displayPhotos[index]
             updatedPhoto.label.labels = labels
             displayPhotos[index] = updatedPhoto
         }
 
-        self.editingPhoto = nil
+        if var currentSearch = searchingPhotos,
+           let searchIndex = currentSearch.firstIndex(where: { $0.id == id }) {
+            var updatedPhoto = currentSearch[searchIndex]
+            updatedPhoto.label.labels = labels
+            currentSearch[searchIndex] = updatedPhoto
+            searchingPhotos = currentSearch
+        }
+
+        if editingPhoto?.id == id {
+            editingPhoto = nil
+        }
+    }
+
+    func saveEditingPhotoLabels(_ labels: [String]) async {
+        guard let editingPhoto = self.editingPhoto else { return }
+        await savePhotoLabels(id: editingPhoto.id, labels: labels)
     }
     
     // 검색 결과가 있었는지, Apple Intelligence를 쓸 수 있었는지와 상관없이 사용자가 실제로

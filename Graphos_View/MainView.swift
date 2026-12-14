@@ -24,14 +24,19 @@ struct MainView: View {
             switch mainViewModel.appStatus {
             case .loading:
                 LoadingView()
+                    .transition(.opacity)
                 
             case .idle:
                 IdleView()
+                    .transition(.opacity)
                 
             case .labelEditing:
                 LabelEditingView()
+                    .transition(.move(edge: .bottom).combined(with: .opacity))
             }
-        }.environmentObject(mainViewModel)
+        }
+        .animation(.easeInOut(duration: 0.28), value: mainViewModel.appStatus)
+        .environmentObject(mainViewModel)
     }
 }
 

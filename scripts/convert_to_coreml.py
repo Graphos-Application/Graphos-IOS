@@ -239,10 +239,6 @@ def main():
             del traced_img
             gc.collect()
 
-            cm_fp16_out = ml_img.predict({"pixel_values": dummy_img.numpy()})["embedding"]
-            fp16_cos = float(np.sum(pt_img_out * cm_fp16_out) / (np.linalg.norm(pt_img_out) * np.linalg.norm(cm_fp16_out)))
-            print(f"   Pre-quant CoreML FP16 cosine sim (realistic probe) = {fp16_cos:.6f}")
-
             img_q_mode = "fp16" if args.quantize == "mixed" else args.quantize
             if img_q_mode != "fp16":
                 ml_img = quantize_mlmodel(ml_img, img_q_mode)
@@ -253,7 +249,7 @@ def main():
             ml_img.save(str(img_out_path))
             cm_img_out = ml_img.predict({"pixel_values": dummy_img.numpy()})["embedding"]
             img_cos = float(np.sum(pt_img_out * cm_img_out) / (np.linalg.norm(pt_img_out) * np.linalg.norm(cm_img_out)))
-            print(f"   Saved -> {img_out_path} ({img_q_mode}) | PyTorch vs CoreML cosine sim = {img_cos:.6f}")
+            print(f"   Saved -> {img_out_path} ({img_q_mode}) | PyTorch vs CoreML cosine sim = {img_cos:.6f}", flush=True)
             del ml_img
         else:
             del traced_img

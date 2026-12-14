@@ -98,9 +98,9 @@ struct LoadingView: View {
                         }
 
                         VStack(alignment: .leading, spacing: 5) {
-                            Label("AI 인덱싱이 완료된 사진만 검색 결과에 표시됩니다.", systemImage: "magnifyingglass")
-                            Label("최신 사진부터 분석되며, 최초 1회 완료 후엔 새 사진만 추가됩니다.", systemImage: "clock.arrow.circlepath")
-                            Label("지금 넘어가거나 앱을 백그라운드로 내려도 인덱싱은 계속 유지됩니다.", systemImage: "arrow.triangle.2.circlepath")
+                            SwiftUI.Label("AI 인덱싱이 완료된 사진만 검색 결과에 표시됩니다.", systemImage: "magnifyingglass")
+                            SwiftUI.Label("최신 사진부터 분석되며, 최초 1회 완료 후엔 새 사진만 추가됩니다.", systemImage: "clock.arrow.circlepath")
+                            SwiftUI.Label("지금 넘어가거나 앱을 백그라운드로 내려도 인덱싱은 계속 유지됩니다.", systemImage: "arrow.triangle.2.circlepath")
                         }
                         .font(.caption)
                         .foregroundColor(.secondary)

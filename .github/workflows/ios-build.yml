@@ -36,6 +36,7 @@ on:
         options:
           - int8_block
           - int8
+          - mixed
           - fp16
 
 concurrency:

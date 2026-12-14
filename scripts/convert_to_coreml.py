@@ -181,11 +181,22 @@ def quantize_mlmodel(ml_model, mode: str):
     return ml_model
 
 
+def make_realistic_probe_image(img_sz: int) -> torch.Tensor:
+    """Smooth multi-scale RGB image in [-1, 1] matching natural photograph spatial frequencies."""
+    y = torch.linspace(-1.0, 1.0, img_sz).view(img_sz, 1).expand(img_sz, img_sz)
+    x = torch.linspace(-1.0, 1.0, img_sz).view(1, img_sz).expand(img_sz, img_sz)
+    r = 0.6 * torch.sin(3.0 * x + 1.5 * y) + 0.3 * torch.cos(7.0 * (x * x + y * y))
+    g = 0.5 * torch.cos(2.5 * y - 2.0 * x) + 0.3 * torch.sin(5.0 * x) * torch.cos(5.0 * y)
+    b = 0.5 * x * y + 0.4 * torch.sin(4.0 * y) - 0.15
+    img = torch.stack([r, g, b], dim=0).clamp(-1.0, 1.0).unsqueeze(0).to(torch.float32)
+    return img
+
+
 def main():
     ap = argparse.ArgumentParser()
     ap.add_argument("--model-dir", required=True)
     ap.add_argument("--out-dir", required=True)
-    ap.add_argument("--quantize", choices=["fp16", "int8", "int8_block", "palettize6"], default="int8_block")
+    ap.add_argument("--quantize", choices=["fp16", "int8", "int8_block", "mixed", "palettize6"], default="int8")
     ap.add_argument("--min-ios", choices=["17", "18"], default="18")
     ap.add_argument("--part", choices=["all", "vision", "text"], default="all")
     ap.add_argument("--trace-only", action="store_true", help="Only verify PyTorch JIT tracing (no coremltools)")
@@ -205,7 +216,7 @@ def main():
         print(f"\n[1/3] Loading & tracing GraphosImageEncoder ({img_sz}x{img_sz}, dim={emb_dim}) ...")
         vision_model = load_submodel_cpu(SiglipVisionModel, model_dir)
         img_wrapper = ImageEncoderWrapper(vision_model).eval()
-        dummy_img = torch.empty(1, 3, img_sz, img_sz, dtype=torch.float32).uniform_(-1.0, 1.0)
+        dummy_img = make_realistic_probe_image(img_sz)
         with torch.no_grad():
             pt_img_out = img_wrapper(dummy_img).numpy()
             traced_img = torch.jit.trace(img_wrapper, dummy_img)
@@ -227,14 +238,22 @@ def main():
             )
             del traced_img
             gc.collect()
-            ml_img = quantize_mlmodel(ml_img, args.quantize)
+
+            cm_fp16_out = ml_img.predict({"pixel_values": dummy_img.numpy()})["embedding"]
+            fp16_cos = float(np.sum(pt_img_out * cm_fp16_out) / (np.linalg.norm(pt_img_out) * np.linalg.norm(cm_fp16_out)))
+            print(f"   Pre-quant CoreML FP16 cosine sim (realistic probe) = {fp16_cos:.6f}")
+
+            img_q_mode = "fp16" if args.quantize == "mixed" else args.quantize
+            if img_q_mode != "fp16":
+                ml_img = quantize_mlmodel(ml_img, img_q_mode)
+
             img_out_path = out_dir / "GraphosImageEncoder.mlpackage"
             if img_out_path.exists():
                 shutil.rmtree(img_out_path)
             ml_img.save(str(img_out_path))
             cm_img_out = ml_img.predict({"pixel_values": dummy_img.numpy()})["embedding"]
             img_cos = float(np.sum(pt_img_out * cm_img_out) / (np.linalg.norm(pt_img_out) * np.linalg.norm(cm_img_out)))
-            print(f"   Saved -> {img_out_path} | PyTorch vs CoreML cosine sim = {img_cos:.6f}")
+            print(f"   Saved -> {img_out_path} ({img_q_mode}) | PyTorch vs CoreML cosine sim = {img_cos:.6f}")
             del ml_img
         else:
             del traced_img
@@ -267,14 +286,16 @@ def main():
             )
             del traced_txt
             gc.collect()
-            ml_txt = quantize_mlmodel(ml_txt, args.quantize)
+            txt_q_mode = "int8" if args.quantize == "mixed" else args.quantize
+            if txt_q_mode != "fp16":
+                ml_txt = quantize_mlmodel(ml_txt, txt_q_mode)
             txt_out_path = out_dir / "GraphosTextEncoder.mlpackage"
             if txt_out_path.exists():
                 shutil.rmtree(txt_out_path)
             ml_txt.save(str(txt_out_path))
             cm_txt_out = ml_txt.predict({"input_ids": dummy_ids.numpy()})["embedding"]
             txt_cos = float(np.sum(pt_txt_out * cm_txt_out) / (np.linalg.norm(pt_txt_out) * np.linalg.norm(cm_txt_out)))
-            print(f"   Saved -> {txt_out_path} | PyTorch vs CoreML cosine sim = {txt_cos:.6f}")
+            print(f"   Saved -> {txt_out_path} ({txt_q_mode}) | PyTorch vs CoreML cosine sim = {txt_cos:.6f}")
             del ml_txt
         else:
             del traced_txt

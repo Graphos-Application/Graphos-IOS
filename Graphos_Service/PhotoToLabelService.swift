@@ -70,13 +70,34 @@ extension Photo{
                     return
                 }
 
-                if let cgImage = uiImage?.cgImage {
-                    continuation.resume(returning: cgImage)
+                if let uiImage {
+                    if let upright = Self.normalizedUprightCGImage(from: uiImage) {
+                        continuation.resume(returning: upright)
+                    } else if let cgImage = uiImage.cgImage {
+                        continuation.resume(returning: cgImage)
+                    } else {
+                        continuation.resume(throwing: PhotoError.cgImageConvertFailed)
+                    }
                 } else {
                     continuation.resume(throwing: PhotoError.cgImageConvertFailed)
                 }
             }
         }
+    }
+
+    // 세로로 촬영된 iPhone 사진의 EXIF 회전 정보를 반영해 정방향 CGImage로 정규화
+    private nonisolated static func normalizedUprightCGImage(from image: UIImage) -> CGImage? {
+        if image.imageOrientation == .up, let cg = image.cgImage {
+            return cg
+        }
+        let format = UIGraphicsImageRendererFormat.default()
+        format.scale = 1.0
+        format.opaque = true
+        let renderer = UIGraphicsImageRenderer(size: image.size, format: format)
+        let rendered = renderer.image { _ in
+            image.draw(in: CGRect(origin: .zero, size: image.size))
+        }
+        return rendered.cgImage
     }
 }
 

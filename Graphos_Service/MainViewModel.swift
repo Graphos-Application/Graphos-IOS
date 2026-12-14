@@ -149,7 +149,7 @@ class MainViewModel: ObservableObject {
         //    100% 오프라인 SigLIP 2 임베딩 + Vision OCR + 수동 태그 하이브리드 검색 (Apple Intelligence 불필요)
         if isCoreMLSearchActive {
             let hits = await Task.detached(priority: .userInitiated) {
-                let queryEmbedding = try? GraphosCoreMLModelProvider.shared.encodeText(trimmedPrompt)
+                let queryEmbedding = try? GraphosCoreMLModelProvider.shared.encodeSearchQuery(trimmedPrompt)
                 return HybridPhotoSearchEngine.rank(
                     query: trimmedPrompt,
                     queryEmbedding: queryEmbedding,

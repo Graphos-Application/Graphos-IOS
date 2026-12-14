@@ -45,6 +45,8 @@ struct HybridPhotoSearchEngine {
         var scored: [SearchHit] = []
         scored.reserveCapacity(candidates.count)
 
+        var visualScores: [Float] = []
+        visualScores.reserveCapacity(candidates.count)
         var maxVisualScore: Float = -1.0
 
         for item in candidates {
@@ -61,6 +63,7 @@ struct HybridPhotoSearchEngine {
                 vDSP_dotpr(qVec, 1, pVec, 1, &dot, vDSP_Length(queryDim))
                 visualScore = dot
                 hasVisual = true
+                visualScores.append(dot)
                 if dot > maxVisualScore {
                     maxVisualScore = dot
                 }
@@ -118,10 +121,24 @@ struct HybridPhotoSearchEngine {
             }
         }
 
-        // SigLIP 2 임베딩 검색 시 동적 임계값:
-        // SigLIP 2 코사인 유사도는 보통 정답이 0.08~0.25, 무관한 사진이 -0.05~0.04 분포.
-        // OCR/태그가 직접 일치한 사진은 무조건 포함하고, 시각 임베딩만 있는 경우 상위권만 필터링.
-        let visualFloor: Float = max(0.05, maxVisualScore - 0.09)
+        // SigLIP 2 학습 분포(logit_scale≈110, logit_bias≈-16) 기반 정밀 컷오프:
+        // - cosine < 0.098: 학습된 매칭 확률 < 0.4% (실제 관련 없는 노이즈 컷)
+        // - maxVisualScore - 0.032: 1등 정답 대비 크게 떨어지는 약한 연관 사진(예: 3D프린터 검색 시 일반 회로/부품) 차단
+        // - mean + 2.0 * std: 사용자 보관함 전체 분포 대비 통계적으로 유의미한 상위 사진만 통과
+        var zFloor: Float = 0.098
+        if visualScores.count >= 15 {
+            var mean: Float = 0
+            vDSP_meanv(visualScores, 1, &mean, vDSP_Length(visualScores.count))
+            var sumSqDiff: Float = 0
+            for v in visualScores {
+                let d = v - mean
+                sumSqDiff += d * d
+            }
+            let std = sqrt(sumSqDiff / Float(visualScores.count))
+            zFloor = mean + 2.0 * std
+        }
+
+        let visualFloor: Float = max(0.098, maxVisualScore - 0.032, zFloor)
 
         let filtered = scored.filter { hit in
             if hit.ocrMatched || hit.tagMatched {

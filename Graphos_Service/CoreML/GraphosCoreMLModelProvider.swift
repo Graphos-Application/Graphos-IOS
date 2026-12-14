@@ -133,7 +133,7 @@ final class GraphosCoreMLModelProvider: @unchecked Sendable {
             self.tokenizer = loadedTok
             self.imageModel = loadedImg
             self.textModel = loadedTxt
-            self.modelSignature = "\(loadedTok.modelVersion)_\(self.imageSize)_d\(self.embeddingDim)"
+            self.modelSignature = "\(loadedTok.modelVersion)_\(self.imageSize)_d\(self.embeddingDim)_r2"
         } catch {
             self.tokenizer = nil
             self.imageModel = nil
@@ -159,6 +159,37 @@ final class GraphosCoreMLModelProvider: @unchecked Sendable {
         }
 
         return l2Normalize(extractFloatVector(from: multiArray))
+    }
+
+    /// 짧은 키워드/영문 소문자("3d 프린터" 등) 검색 정확도를 높이기 위한 다중 프롬프트 평균 임베딩
+    nonisolated func encodeSearchQuery(_ query: String) throws -> [Float] {
+        let trimmed = query.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmed.isEmpty else { return try encodeText(trimmed) }
+
+        var variants: [String] = [trimmed]
+        let upperAscii = trimmed.replacingOccurrences(of: "3d", with: "3D", options: .caseInsensitive)
+        if upperAscii != trimmed {
+            variants.append(upperAscii)
+        }
+        // 짧은 단어(10자 이하)는 학습 데이터 분포와 일치하는 "~ 사진" 변형을 함께 평균
+        if trimmed.count <= 12, !trimmed.contains("사진") {
+            variants.append("\(upperAscii) 사진")
+        }
+
+        var sumVec: [Float]? = nil
+        var count: Float = 0
+        for v in variants {
+            let vec = try encodeText(v)
+            if var acc = sumVec, acc.count == vec.count {
+                vDSP_vadd(acc, 1, vec, 1, &acc, 1, vDSP_Length(vec.count))
+                sumVec = acc
+            } else {
+                sumVec = vec
+            }
+            count += 1
+        }
+        guard let sumVec, count > 0 else { return try encodeText(trimmed) }
+        return l2Normalize(sumVec)
     }
 
     /// 한국어/영어 검색 문장 -> BPE 토크나이징 -> Core ML TextEncoder -> L2 정규화 임베딩

@@ -8,6 +8,7 @@
 import Foundation
 import Photos
 import Combine
+import SwiftUI
 
 struct PhotoDetailContext: Identifiable {
     let photos: [DisplayPhoto]
@@ -36,6 +37,24 @@ class MainViewModel: ObservableObject {
 
     @Published var appStatus: AppStatus = .loading
     @Published var isSearching: Bool = false
+
+    // 백그라운드 AI 인덱싱 실시간 상태 (LoadingView / IdleView / SearchingView 공통 구독)
+    @Published var isBackgroundIndexing: Bool = false
+    @Published var indexedPhotoCount: Int = 0
+    @Published var totalPhotoCount: Int = 0
+    @Published var remainingToIndexCount: Int = 0
+
+    private var indexingTask: Task<Void, Never>? = nil
+    private var pauseIndexingUntil: Date = .distantPast
+
+    var indexingProgress: Double {
+        guard totalPhotoCount > 0 else { return 1.0 }
+        return min(max(Double(indexedPhotoCount) / Double(totalPhotoCount), 0), 1)
+    }
+
+    var isIndexingComplete: Bool {
+        totalPhotoCount > 0 && remainingToIndexCount == 0 && !isBackgroundIndexing
+    }
 
     var isCoreMLSearchActive: Bool {
         GraphosCoreMLModelProvider.shared.isAvailable
@@ -126,6 +145,203 @@ class MainViewModel: ObservableObject {
         let photos: [Photo] = await localStorageManger.loadAllPhotos()
         _ = (labels, photos)
     }
+
+    /// 보관함 사진 + 저장된 임베딩/라벨을 즉시 로드하고, 미완료 사진은 최신순으로 백그라운드 인덱싱 시작
+    /// - Returns: 인덱싱해야 할 사진이 1장 이상 있는지 여부
+    @MainActor
+    func prepareLibraryAndStartIndexing() async -> Bool {
+        let fetchedPhotos = await localStorageManger.loadAllPhotos()
+        guard !fetchedPhotos.isEmpty else {
+            self.displayPhotos = []
+            self.indexedRecords = [:]
+            self.totalPhotoCount = 0
+            self.indexedPhotoCount = 0
+            self.remainingToIndexCount = 0
+            self.isBackgroundIndexing = false
+            return false
+        }
+
+        let activeIds = fetchedPhotos.map { $0.id }
+        await appStorageManager.deleteOrphanedLabels(activatePhotoIds: activeIds)
+        await photoIndexStorageManager.deleteOrphanedRecords(activePhotoIds: activeIds)
+
+        let existingLabelsById = Dictionary(
+            uniqueKeysWithValues: await appStorageManager.loadAllLabels().map { ($0.id, $0) }
+        )
+        let recordsById = Dictionary(
+            uniqueKeysWithValues: await photoIndexStorageManager.loadAllRecords().map { ($0.id, $0) }
+        )
+
+        var builtDisplayPhotos: [DisplayPhoto] = []
+        builtDisplayPhotos.reserveCapacity(fetchedPhotos.count)
+        for photo in fetchedPhotos {
+            let label = existingLabelsById[photo.id] ?? Label(id: photo.id)
+            builtDisplayPhotos.append(DisplayPhoto(photo: photo, label: label))
+        }
+
+        self.displayPhotos = builtDisplayPhotos
+        self.indexedRecords = recordsById
+
+        return startBackgroundIndexingIfNeeded(existingLabelsById: existingLabelsById)
+    }
+
+    /// 최신 사진부터 우선 인덱싱 (갤러리 이동/백그라운드 전환 시에도 중단되지 않고 계속 진행)
+    @MainActor
+    @discardableResult
+    func startBackgroundIndexingIfNeeded(existingLabelsById: [String: Label]? = nil) -> Bool {
+        if indexingTask != nil {
+            return remainingToIndexCount > 0
+        }
+
+        let coreMLActive = isCoreMLSearchActive
+        let currentSignature = coreMLActive
+            ? GraphosCoreMLModelProvider.shared.modelSignature
+            : "ocr_only_v1"
+
+        // 최신 사진이 먼저 검색될 수 있도록 displayPhotos 역순(최신 -> 과거)으로 인덱싱
+        let targetsToIndex: [DisplayPhoto] = displayPhotos.reversed().filter { item in
+            let existingRecord = indexedRecords[item.id]
+            if coreMLActive {
+                guard let existingRecord else { return true }
+                return existingRecord.modelSignature != currentSignature || existingRecord.vector.isEmpty
+            } else {
+                let hasLabel = (existingLabelsById?[item.id] != nil) || !item.label.labels.isEmpty
+                return !hasLabel || existingRecord == nil
+            }
+        }
+
+        totalPhotoCount = displayPhotos.count
+        remainingToIndexCount = targetsToIndex.count
+        indexedPhotoCount = max(0, totalPhotoCount - remainingToIndexCount)
+
+        guard !targetsToIndex.isEmpty else {
+            isBackgroundIndexing = false
+            BackgroundIndexingCoordinator.shared.scheduleProcessingTaskIfNeeded(remainingCount: 0)
+            return false
+        }
+
+        isBackgroundIndexing = true
+        let labelService = photoToLabelService
+        let labelStorage = appStorageManager
+        let indexStorage = photoIndexStorageManager
+        let maxConcurrent = coreMLActive
+            ? (GraphosCoreMLModelProvider.shared.imageSize >= 384 ? 1 : 2)
+            : 4
+
+        indexingTask = Task { @MainActor [weak self] in
+            guard let self else { return }
+            defer {
+                self.indexingTask = nil
+                self.isBackgroundIndexing = false
+                if self.remainingToIndexCount == 0 {
+                    GraphosCoreMLModelProvider.shared.unloadImageModel()
+                    BackgroundIndexingCoordinator.shared.scheduleProcessingTaskIfNeeded(remainingCount: 0)
+                    BackgroundIndexingCoordinator.shared.endForegroundContinuationTask()
+                }
+            }
+
+            var pending = targetsToIndex[...]
+
+            while !pending.isEmpty, !Task.isCancelled {
+                // 사용자가 검색 중이거나 직전 검색 직후 6초 동안은 TextEncoder 메모리 충돌을 막기 위해 잠시 양보
+                while (self.isSearching || Date() < self.pauseIndexingUntil), !Task.isCancelled {
+                    try? await Task.sleep(nanoseconds: 250_000_000)
+                }
+                if Task.isCancelled { break }
+
+                let batchCount = min(maxConcurrent, pending.count)
+                var batch: [DisplayPhoto] = []
+                batch.reserveCapacity(batchCount)
+                for _ in 0..<batchCount {
+                    if let next = pending.popFirst() {
+                        batch.append(next)
+                    }
+                }
+
+                await withTaskGroup(of: (id: String, payload: PhotoIndexPayload, needsLegacy: Bool)?.self) { group in
+                    for target in batch {
+                        let needsLegacy = !coreMLActive && target.label.labels.isEmpty
+                        group.addTask {
+                            guard !Task.isCancelled else { return nil }
+                            guard let payload = await labelService.indexPhoto(
+                                photo: target.photo,
+                                useCoreML: coreMLActive,
+                                needsLegacyLabels: needsLegacy
+                            ) else {
+                                return nil
+                            }
+                            return (target.id, payload, needsLegacy)
+                        }
+                    }
+
+                    for await result in group {
+                        if let result {
+                            if result.needsLegacy,
+                               let index = self.displayPhotos.firstIndex(where: { $0.id == result.id }) {
+                                self.displayPhotos[index].label.labels = result.payload.legacyLabels
+                                await labelStorage.saveLabel(label: self.displayPhotos[index].label)
+                            }
+
+                            let record = IndexedPhotoRecord(
+                                id: result.id,
+                                modelSignature: currentSignature,
+                                vector: result.payload.embedding,
+                                ocrText: result.payload.ocrText
+                            )
+                            self.indexedRecords[result.id] = record
+                            await indexStorage.upsertRecord(
+                                id: record.id,
+                                modelSignature: record.modelSignature,
+                                vector: record.vector,
+                                ocrText: record.ocrText
+                            )
+                        }
+
+                        self.remainingToIndexCount = max(0, self.remainingToIndexCount - 1)
+                        self.indexedPhotoCount = min(self.totalPhotoCount, self.indexedPhotoCount + 1)
+                    }
+                }
+            }
+        }
+
+        return true
+    }
+
+    /// 앱이 백그라운드로 내려가거나 복귀할 때 인덱싱을 안전하게 유지/예약/재개
+    @MainActor
+    func handleScenePhaseChange(_ phase: ScenePhase) async {
+        switch phase {
+        case .background:
+            if remainingToIndexCount > 0 || isBackgroundIndexing {
+                // 1) 홈 화면 전환 직후 iOS 백그라운드 연장 시간 동안 인덱싱 계속 진행
+                BackgroundIndexingCoordinator.shared.beginForegroundContinuationTask { [weak self] in
+                    self?.indexingTask?.cancel()
+                    self?.indexingTask = nil
+                    self?.isBackgroundIndexing = false
+                    GraphosCoreMLModelProvider.shared.unloadImageModel()
+                }
+                // 2) 연장 시간 종료 후에도 iOS 유휴/충전 시간에 이어서 완료되도록 BGProcessingTask 예약
+                BackgroundIndexingCoordinator.shared.scheduleProcessingTaskIfNeeded(remainingCount: remainingToIndexCount)
+            }
+
+        case .active:
+            BackgroundIndexingCoordinator.shared.endForegroundContinuationTask()
+            guard !displayPhotos.isEmpty else { return }
+
+            // 백그라운드(BGProcessingTask)에서 추가로 인덱싱된 레코드를 메모리에 동기화
+            let latestRecords = Dictionary(
+                uniqueKeysWithValues: await photoIndexStorageManager.loadAllRecords().map { ($0.id, $0) }
+            )
+            self.indexedRecords = latestRecords
+
+            if indexingTask == nil {
+                startBackgroundIndexingIfNeeded()
+            }
+
+        default:
+            break
+        }
+    }
     
     func searchPhotos(prompt: String) async {
         let trimmedPrompt = prompt.trimmingCharacters(in: .whitespacesAndNewlines)
@@ -137,6 +353,7 @@ class MainViewModel: ObservableObject {
         }
 
         isSearching = true
+        pauseIndexingUntil = Date().addingTimeInterval(6.0)
         searchUnavailableStatus = nil
 
         let photosById = Dictionary(uniqueKeysWithValues: displayPhotos.map { ($0.id, $0) })

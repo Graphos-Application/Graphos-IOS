@@ -97,6 +97,16 @@ struct IdleView: View {
                 if !isSearching {
                     header
                 }
+
+                if !isSearching, mainViewModel.isBackgroundIndexing {
+                    VStack {
+                        Spacer()
+                        backgroundIndexingPill
+                            .padding(.horizontal, 16)
+                            .padding(.bottom, 12)
+                    }
+                    .transition(.move(edge: .bottom).combined(with: .opacity))
+                }
             }
             .background(
                 GeometryReader { geometry in
@@ -233,5 +243,38 @@ struct IdleView: View {
             .defaultScrollAnchor(.bottom)
         }
         .ignoresSafeArea(.container, edges: .bottom)
+    }
+
+    private var backgroundIndexingPill: some View {
+        HStack(spacing: 10) {
+            ProgressView()
+                .controlSize(.small)
+
+            VStack(alignment: .leading, spacing: 2) {
+                HStack(spacing: 5) {
+                    Text("백그라운드 AI 인덱싱 중")
+                        .font(.caption.weight(.semibold))
+                        .foregroundColor(.primary)
+                    Text("\(mainViewModel.indexedPhotoCount.formatted())/\(mainViewModel.totalPhotoCount.formatted())장 (\(Int(mainViewModel.indexingProgress * 100))%)")
+                        .font(.caption.weight(.medium))
+                        .monospacedDigit()
+                        .foregroundColor(.accentColor)
+                }
+                Text("완료된 최신 사진부터 검색 가능 · 백그라운드에서도 유지")
+                    .font(.caption2)
+                    .foregroundColor(.secondary)
+                    .lineLimit(1)
+            }
+
+            Spacer(minLength: 0)
+        }
+        .padding(.horizontal, 14)
+        .padding(.vertical, 10)
+        .background(.ultraThinMaterial, in: Capsule())
+        .overlay(
+            Capsule()
+                .strokeBorder(Color.primary.opacity(0.08), lineWidth: 0.5)
+        )
+        .shadow(color: Color.black.opacity(0.08), radius: 8, y: 3)
     }
 }

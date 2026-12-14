@@ -13,34 +13,22 @@ struct LoadingView: View {
     @Environment(\.scenePhase) private var scenePhase
 
     @State var loadingStatus: LoadingStatus = .loadingPictures
-    @State private var labeledCount: Int = 0
-    @State private var totalToLabel: Int = 0
-    @State private var skipRequested = false
     @State private var isProcessing = false
     @State private var appleIntelligenceStatus: AppleIntelligenceStatus = .available
     @State private var showAppleIntelligenceAlert = false
 
     private let permissionManager: PermissionManager = PermissionManager()
-    private let appStorageManager: AppStorageManager = AppStorageManager()
-    private let photoIndexStorageManager: PhotoIndexStorageManager = PhotoIndexStorageManager()
-    private let localStorageManger: LocalStorageManger = LocalStorageManger()
-    private let photoToLabelService: PhotoToLabelService = PhotoToLabelService()
     private let appleIntelligenceManager: AppleIntelligenceManager = AppleIntelligenceManager()
 
     private var isCoreMLActive: Bool {
         GraphosCoreMLModelProvider.shared.isAvailable
     }
 
-    private var labelingProgress: Double {
-        guard totalToLabel > 0 else { return 0 }
-        return min(max(Double(labeledCount) / Double(totalToLabel), 0), 1)
-    }
-
     var body: some View {
         ZStack {
             Color(.systemBackground).ignoresSafeArea()
 
-            VStack(spacing: 24) {
+            VStack(spacing: 22) {
                 Spacer()
 
                 switch loadingStatus {
@@ -69,46 +57,74 @@ struct LoadingView: View {
                             .foregroundColor(.primary)
 
                         Text(isCoreMLActive
-                             ? "네트워크 없이 기기 안에서 사진 특징과 텍스트를 추출하고 있어요"
+                             ? "네트워크 없이 기기 안에서 최신 사진부터 특징과 텍스트를 분석하고 있어요"
                              : "온디바이스에서 안전하게 사진을 분류하고 있어요")
                             .font(.subheadline)
                             .foregroundColor(.secondary)
                             .multilineTextAlignment(.center)
                     }
 
-                    if totalToLabel > 0 {
+                    if mainViewModel.totalPhotoCount > 0 {
                         VStack(spacing: 10) {
-                            ProgressView(value: labelingProgress)
+                            ProgressView(value: mainViewModel.indexingProgress)
                                 .progressViewStyle(.linear)
                                 .tint(.accentColor)
-                                .frame(maxWidth: 240)
+                                .frame(maxWidth: 260)
 
                             HStack(spacing: 6) {
-                                Text("\(labeledCount.formatted()) / \(totalToLabel.formatted())장")
+                                Text("\(mainViewModel.indexedPhotoCount.formatted()) / \(mainViewModel.totalPhotoCount.formatted())장")
                                 Text("·")
-                                Text("\(Int(labelingProgress * 100))%")
+                                Text("\(Int(mainViewModel.indexingProgress * 100))%")
                             }
-                            .font(.caption.weight(.medium))
+                            .font(.caption.weight(.semibold))
                             .monospacedDigit()
                             .foregroundColor(.secondary)
                         }
                         .padding(.top, 2)
-
-                        Button {
-                            skipRequested = true
-                        } label: {
-                            Text("지금 건너뛰기")
-                                .font(.subheadline.weight(.medium))
-                                .foregroundColor(.primary)
-                                .padding(.horizontal, 18)
-                                .padding(.vertical, 9)
-                                .background(Color(.secondarySystemBackground), in: Capsule())
-                        }
-                        .padding(.top, 6)
                     } else {
                         ProgressView()
                             .controlSize(.regular)
                     }
+
+                    // 사전 안내 카드: 인덱싱 완료된 사진만 검색된다는 점과 백그라운드 유지 안내
+                    VStack(alignment: .leading, spacing: 8) {
+                        HStack(spacing: 6) {
+                            Image(systemName: "info.circle.fill")
+                                .font(.subheadline)
+                                .foregroundColor(.accentColor)
+                            Text("검색 이용 안내")
+                                .font(.subheadline.weight(.semibold))
+                                .foregroundColor(.primary)
+                        }
+
+                        VStack(alignment: .leading, spacing: 5) {
+                            Label("AI 인덱싱이 완료된 사진만 검색 결과에 표시됩니다.", systemImage: "magnifyingglass")
+                            Label("최신 사진부터 분석되며, 최초 1회 완료 후엔 새 사진만 추가됩니다.", systemImage: "clock.arrow.circlepath")
+                            Label("지금 넘어가거나 앱을 백그라운드로 내려도 인덱싱은 계속 유지됩니다.", systemImage: "arrow.triangle.2.circlepath")
+                        }
+                        .font(.caption)
+                        .foregroundColor(.secondary)
+                    }
+                    .frame(maxWidth: 320, alignment: .leading)
+                    .padding(14)
+                    .background(
+                        Color(.secondarySystemBackground),
+                        in: RoundedRectangle(cornerRadius: 14, style: .continuous)
+                    )
+                    .padding(.top, 4)
+
+                    Button {
+                        // 인덱싱을 중단하지 않고 백그라운드로 유지한 채 즉시 보관함으로 진입
+                        mainViewModel.appStatus = .idle
+                    } label: {
+                        Text("백그라운드에서 계속하고 바로 보기")
+                            .font(.subheadline.weight(.semibold))
+                            .foregroundColor(.primary)
+                            .padding(.horizontal, 20)
+                            .padding(.vertical, 11)
+                            .background(Color(.secondarySystemBackground), in: Capsule())
+                    }
+                    .padding(.top, 4)
 
                 case .permissionDenied:
                     statusBadge(systemName: "photo.on.rectangle.angled", tint: .orange)
@@ -153,7 +169,7 @@ struct LoadingView: View {
 
                 Spacer()
             }
-            .padding(.horizontal, 32)
+            .padding(.horizontal, 28)
         }
         .task {
             await checkPermissionAndStart()
@@ -163,6 +179,11 @@ struct LoadingView: View {
                 Task {
                     await checkPermissionAndStart()
                 }
+            }
+        }
+        .onChange(of: mainViewModel.isIndexingComplete) { _, completed in
+            if completed, loadingStatus == .labeling {
+                mainViewModel.appStatus = .idle
             }
         }
         .alert("Apple Intelligence 안내", isPresented: $showAppleIntelligenceAlert) {
@@ -217,9 +238,6 @@ struct LoadingView: View {
         }
     }
 
-    // 커스텀 Core ML SigLIP 2 모델이 탑재된 경우 Apple Intelligence 없이도
-    // 모든 기기(iOS 17+/A14+)에서 100% 오프라인 검색이 가능하므로 안내 팝업을 띄우지 않음.
-    // 모델 파일이 아직 없을 때만 기존 Apple Intelligence 상태를 확인함.
     private func checkAppleIntelligence() {
         guard !isCoreMLActive else { return }
         appleIntelligenceStatus = appleIntelligenceManager.checkAvailability()
@@ -231,143 +249,11 @@ struct LoadingView: View {
     @MainActor
     private func startPhotoProcessingFlow() async {
         loadingStatus = .loadingPictures
-
-        guard let fetchedPhotos = await fetchPhotosFromLocalStorage() else {
-            mainViewModel.displayPhotos = []
-            mainViewModel.indexedRecords = [:]
+        let needsIndexing = await mainViewModel.prepareLibraryAndStartIndexing()
+        if needsIndexing {
+            loadingStatus = .labeling
+        } else {
             mainViewModel.appStatus = .idle
-            return
         }
-
-        let activeIds = fetchedPhotos.map { $0.id }
-        await appStorageManager.deleteOrphanedLabels(activatePhotoIds: activeIds)
-        await photoIndexStorageManager.deleteOrphanedRecords(activePhotoIds: activeIds)
-
-        let result = await fetchAndIndexDisplayPhotos(photos: fetchedPhotos)
-        GraphosCoreMLModelProvider.shared.unloadImageModel()
-        mainViewModel.displayPhotos = result.photos
-        mainViewModel.indexedRecords = result.records
-        mainViewModel.appStatus = .idle
-    }
-
-    private func fetchPhotosFromLocalStorage() async -> [Photo]? {
-        return await localStorageManger.loadAllPhotos()
-    }
-
-    private var maxConcurrentIndexing: Int {
-        if isCoreMLActive {
-            return GraphosCoreMLModelProvider.shared.imageSize >= 384 ? 1 : 2
-        }
-        return 6
-    }
-
-    @MainActor
-    private func fetchAndIndexDisplayPhotos(
-        photos: [Photo]
-    ) async -> (photos: [DisplayPhoto], records: [String: IndexedPhotoRecord]) {
-        let existingLabelsById = Dictionary(
-            uniqueKeysWithValues: await appStorageManager.loadAllLabels().map { ($0.id, $0) }
-        )
-        var recordsById = Dictionary(
-            uniqueKeysWithValues: await photoIndexStorageManager.loadAllRecords().map { ($0.id, $0) }
-        )
-
-        var displayPhotos: [DisplayPhoto] = []
-        displayPhotos.reserveCapacity(photos.count)
-
-        for photo in photos {
-            let label = existingLabelsById[photo.id] ?? Label(id: photo.id)
-            displayPhotos.append(DisplayPhoto(photo: photo, label: label))
-        }
-
-        let coreMLActive = isCoreMLActive
-        let currentSignature = coreMLActive
-            ? GraphosCoreMLModelProvider.shared.modelSignature
-            : "ocr_only_v1"
-
-        // 인덱싱이 필요한 사진 선별:
-        // - Core ML 활성 시: 임베딩 레코드가 없거나 모델 버전/차원이 바뀐 사진
-        // - 폴백 모드 시: 라벨 레코드가 없거나 OCR 레코드가 없는 사진
-        let targetsToIndex: [DisplayPhoto] = displayPhotos.filter { item in
-            let existingRecord = recordsById[item.id]
-            if coreMLActive {
-                guard let existingRecord else { return true }
-                return existingRecord.modelSignature != currentSignature || existingRecord.vector.isEmpty
-            } else {
-                return existingLabelsById[item.id] == nil || existingRecord == nil
-            }
-        }
-
-        let labelService = photoToLabelService
-        let labelStorage = appStorageManager
-        let indexStorage = photoIndexStorageManager
-
-        labeledCount = 0
-        totalToLabel = targetsToIndex.count
-
-        guard !targetsToIndex.isEmpty else {
-            return (displayPhotos, recordsById)
-        }
-
-        loadingStatus = .labeling
-
-        await withTaskGroup(of: (id: String, payload: PhotoIndexPayload, needsLegacySave: Bool)?.self) { group in
-            var pending = targetsToIndex[...]
-            var inFlight = 0
-
-            func startNext() {
-                guard !skipRequested, let target = pending.popFirst() else { return }
-                let needsLegacy = !coreMLActive && existingLabelsById[target.id] == nil
-                inFlight += 1
-                group.addTask {
-                    guard let payload = await labelService.indexPhoto(
-                        photo: target.photo,
-                        useCoreML: coreMLActive,
-                        needsLegacyLabels: needsLegacy
-                    ) else {
-                        return nil
-                    }
-                    return (target.id, payload, needsLegacy)
-                }
-            }
-
-            for _ in 0..<maxConcurrentIndexing { startNext() }
-
-            while inFlight > 0, let result = await group.next() {
-                inFlight -= 1
-                labeledCount += 1
-
-                if let result {
-                    if result.needsLegacySave,
-                       let index = displayPhotos.firstIndex(where: { $0.id == result.id }) {
-                        displayPhotos[index].label.labels = result.payload.legacyLabels
-                        await labelStorage.saveLabel(label: displayPhotos[index].label)
-                    }
-
-                    let record = IndexedPhotoRecord(
-                        id: result.id,
-                        modelSignature: currentSignature,
-                        vector: result.payload.embedding,
-                        ocrText: result.payload.ocrText
-                    )
-                    recordsById[result.id] = record
-                    await indexStorage.upsertRecord(
-                        id: record.id,
-                        modelSignature: record.modelSignature,
-                        vector: record.vector,
-                        ocrText: record.ocrText
-                    )
-                }
-
-                if skipRequested {
-                    group.cancelAll()
-                    break
-                }
-
-                startNext()
-            }
-        }
-
-        return (displayPhotos, recordsById)
     }
 }

@@ -178,11 +178,11 @@ struct HybridPhotoSearchEngine {
             }
         }
 
-        // SO400M-384 실측 분포 기반 고정밀 컷오프 (실측: 정답 p05=0.133 / 오답 p99=0.127~0.132):
-        // - absFloor = 0.130: 무관한 사진 상위 99%를 원천 차단하면서 정답 95% 유지
-        // - maxVisualScore - 0.028: 1등 정답 대비 크게 떨어지는 약한 연관 사진(예: 기타 사람 vs 타브 악보) 차단
-        // - mean + 2.8 * std: 사용자 보관함 분포 대비 통계적으로 명확한 최상위 사진만 통과
-        let absFloor: Float = 0.130
+        // SO400M-384 실측 분포 기반 고정밀 컷오프:
+        // - absFloor = 0.112: 짧은 단일 명사("타이어" 0.117 등)는 살리면서 저신뢰 노이즈 차단
+        // - maxVisualScore - 0.026: 1등 정답 대비 크게 떨어지는 약한 연관 사진 차단
+        // - mean + 2.6 * std: 사용자 보관함 전체 분포 대비 통계적으로 명확한 상위 사진만 통과
+        let absFloor: Float = 0.112
         var zFloor: Float = absFloor
         if visualScores.count >= 15 {
             var mean: Float = 0
@@ -193,10 +193,10 @@ struct HybridPhotoSearchEngine {
                 sumSqDiff += d * d
             }
             let std = sqrt(sumSqDiff / Float(visualScores.count))
-            zFloor = mean + 2.8 * std
+            zFloor = mean + 2.6 * std
         }
 
-        let visualFloor: Float = max(absFloor, maxVisualScore - 0.028, zFloor)
+        let visualFloor: Float = max(absFloor, maxVisualScore - 0.026, zFloor)
 
         let filtered = scored.filter { hit in
             if hit.ocrMatched || hit.tagMatched {

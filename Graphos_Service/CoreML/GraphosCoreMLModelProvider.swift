@@ -257,11 +257,37 @@ final class GraphosCoreMLModelProvider: @unchecked Sendable {
         }
     }
 
-    /// 짧은 키워드/영문 소문자("3d 프린터" 등) 검색 정확도를 높이기 위한 다중 프롬프트 평균 임베딩
-    nonisolated func encodeSearchQuery(_ query: String) throws -> [Float] {
-        let trimmed = query.trimmingCharacters(in: .whitespacesAndNewlines)
-        guard !trimmed.isEmpty else { return try encodeText(trimmed) }
+    /// "기타들고 있는 사람을 찾아줘" 같은 명령형 어미를 제거해 모델 학습 캡션 분포와 일치시킴
+    private nonisolated static func stripCommandSuffix(_ query: String) -> String {
+        let suffixes = [
+            " 사진 찾아줘", " 사진 보여줘", " 사진 검색해줘",
+            "을 찾아줘", "를 찾아줘", " 찾아줘", "찾아줘",
+            "을 보여줘", "를 보여줘", " 보여줘", "보여줘",
+            "을 검색해줘", "를 검색해줘", " 검색해줘", "검색해줘",
+            "을 알려줘", "를 알려줘", " 알려줘", "알려줘",
+            " 찾아봐", " 보여줄래", " 찾아줄래"
+        ]
+        var cleaned = query
+        for suffix in suffixes {
+            if cleaned.hasSuffix(suffix) {
+                let candidate = String(cleaned.dropLast(suffix.count)).trimmingCharacters(in: .whitespacesAndNewlines)
+                if candidate.count >= 2 {
+                    cleaned = candidate
+                    break
+                }
+            }
+        }
+        return cleaned
+    }
 
+    /// 짧은 키워드/영문 소문자("3d 프린터" 등) 및 명령형 문장 검색 정확도를 높이기 위한 다중 프롬프트 평균 임베딩
+    nonisolated func encodeSearchQuery(_ query: String) throws -> [Float] {
+        let rawTrimmed = query
+            .precomposedStringWithCanonicalMapping
+            .trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !rawTrimmed.isEmpty else { return try encodeText(rawTrimmed) }
+
+        let trimmed = Self.stripCommandSuffix(rawTrimmed)
         var variants: [String] = [trimmed]
         let upperAscii = trimmed.replacingOccurrences(of: "3d", with: "3D", options: .caseInsensitive)
         if upperAscii != trimmed {

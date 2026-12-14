@@ -33,6 +33,9 @@ struct SearchingView: View {
     var body: some View {
         VStack(spacing: 0) {
             searchBar
+            if mainViewModel.isBackgroundIndexing || mainViewModel.remainingToIndexCount > 0 {
+                indexingStatusBanner
+            }
             Divider()
                 .opacity(0.35)
             resultsContent
@@ -153,7 +156,11 @@ struct SearchingView: View {
                     ContentUnavailableView(
                         "검색 결과가 없습니다",
                         systemImage: "photo.on.rectangle.angled",
-                        description: Text("다른 단어나 분위기로 검색해 보세요.")
+                        description: Text(
+                            mainViewModel.remainingToIndexCount > 0
+                                ? "아직 \(mainViewModel.remainingToIndexCount.formatted())장이 백그라운드에서 인덱싱 중이에요. 인덱싱이 완료된 사진만 검색되므로 잠시 후 다시 시도해 보세요."
+                                : "다른 단어나 분위기로 검색해 보세요."
+                        )
                     )
                 }
                 Spacer()
@@ -189,6 +196,22 @@ struct SearchingView: View {
         } else {
             discoveryHome
         }
+    }
+
+    private var indexingStatusBanner: some View {
+        HStack(spacing: 8) {
+            ProgressView()
+                .controlSize(.mini)
+            Text("AI 인덱싱 진행 중 (\(mainViewModel.indexedPhotoCount.formatted())/\(mainViewModel.totalPhotoCount.formatted())장) · 완료된 사진만 검색됩니다")
+                .font(.caption)
+                .monospacedDigit()
+                .foregroundColor(.secondary)
+                .lineLimit(1)
+            Spacer(minLength: 0)
+        }
+        .padding(.horizontal, 16)
+        .padding(.vertical, 7)
+        .background(Color(.secondarySystemBackground))
     }
 
     private var discoveryHome: some View {

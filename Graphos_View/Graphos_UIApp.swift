@@ -9,6 +9,10 @@ import SwiftUI
 
 @main
 struct Graphos_UIApp: App {
+    init() {
+        BackgroundIndexingCoordinator.shared.registerBackgroundTasks()
+    }
+
     var body: some Scene {
         WindowGroup {
             MainView()

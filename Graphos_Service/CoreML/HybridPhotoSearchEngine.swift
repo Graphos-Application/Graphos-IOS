@@ -213,11 +213,11 @@ struct HybridPhotoSearchEngine {
             }
         }
 
-        // SO400M-384 v4 실측 아이폰 사진 분포 기반 컷오프 (실측: 정답 평균 0.168 / 없는 검색어 최악 오답 0.1078):
-        // - absFloor = 0.118: 없는 검색어의 최악 오답(0.1078)을 깔끔히 차단하면서 실전 정답(0.14~0.18) 보존
+        // SO400M-384 v5 Model Soup 실측 아이폰 사진 분포 기반 컷오프 (정답 평균 0.176 / 없는 검색어 최악 오답 0.1061 / 굿노트-타이어 0.061):
+        // - absFloor = 0.120: 없는 검색어 최악 오답(0.1061) 대비 넉넉한 안전 마진(+0.014) 확보, 실전 정답(0.16~0.185) 100% 보존
         // - maxVisualScore - 0.026: 1등 정답 대비 크게 떨어지는 약한 연관 사진 차단
         // - mean + 2.6 * std: 사용자 보관함 전체 분포 대비 통계적으로 명확한 상위 사진만 통과
-        let absFloor: Float = 0.118
+        let absFloor: Float = 0.120
         var zFloor: Float = absFloor
         if visualScores.count >= 15 {
             var mean: Float = 0

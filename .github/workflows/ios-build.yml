@@ -21,13 +21,13 @@ on:
       model_variant:
         description: "Bundle custom SigLIP 2 Core ML model from GitHub Release v1.0-models"
         required: false
-        default: "speed_base256"
+        default: "accuracy_so400m384_v5"
         type: choice
         options:
           - none
-          - speed_base256
           - accuracy_so400m384
           - accuracy_so400m384_v4
+          - accuracy_so400m384_v5
       quantize:
         description: "Core ML weight quantization"
         required: false

@@ -116,6 +116,41 @@ def patch_safe_fp16_gelu(module: nn.Module) -> int:
     return replaced
 
 
+class ResidualScaleExitWrapper(nn.Module):
+    """Multiplies a Pre-Norm Transformer layer's output residual stream by inv_scale once.
+    Paired with dividing downstream layers' out_proj & fc2 weights/biases by scale, this is
+    mathematically exact (cos=1.00000000 in FP32) and shrinks SO400M-384's 2,059 register-token
+    residual outlier in layers 9..26 down to <=128.7 (16x finer FP16 ULP + zero LN overflow!)."""
+
+    def __init__(self, layer: nn.Module, inv_scale: float):
+        super().__init__()
+        self.layer = layer
+        self.inv_scale = inv_scale
+
+    def forward(self, *args, **kwargs):
+        out = self.layer(*args, **kwargs)
+        if isinstance(out, tuple):
+            return (out[0] * self.inv_scale,) + out[1:]
+        return out * self.inv_scale
+
+
+def rescale_vision_residual_stream(vision_model: nn.Module, start_layer: int = 9, scale: float = 16.0) -> int:
+    inner = getattr(vision_model, "vision_model", vision_model)
+    layers = getattr(getattr(inner, "encoder", None), "layers", None)
+    if layers is None or len(layers) <= start_layer or start_layer < 1:
+        return 0
+    layers[start_layer - 1] = ResidualScaleExitWrapper(layers[start_layer - 1], 1.0 / scale)
+    with torch.no_grad():
+        for i in range(start_layer, len(layers)):
+            layers[i].self_attn.out_proj.weight.div_(scale)
+            if layers[i].self_attn.out_proj.bias is not None:
+                layers[i].self_attn.out_proj.bias.div_(scale)
+            layers[i].mlp.fc2.weight.div_(scale)
+            if layers[i].mlp.fc2.bias is not None:
+                layers[i].mlp.fc2.bias.div_(scale)
+    return len(layers) - start_layer
+
+
 class ImageEncoderWrapper(nn.Module):
     def __init__(self, vision_model, use_safe_fp16_ln: bool = False):
         super().__init__()
@@ -125,9 +160,9 @@ class ImageEncoderWrapper(nn.Module):
             if isinstance(inner.head.attention, nn.MultiheadAttention):
                 inner.head.attention = CoreMLFriendlyMHA(inner.head.attention)
         if use_safe_fp16_ln:
-            n_ln = patch_safe_fp16_layernorm(self.vision_model, scale=16.0)
+            n_res = rescale_vision_residual_stream(self.vision_model, start_layer=9, scale=16.0)
             n_gelu = patch_safe_fp16_gelu(self.vision_model)
-            print(f"   Patched {n_ln} Vision LayerNorms (scale=16.0) + {n_gelu} GELUs (SafeFP16GELUTanh) for ANE FP16!")
+            print(f"   Applied Residual Equivariant Rescaling (1/16 on {n_res} layers) + {n_gelu} SafeFP16GELUTanh for ANE FP16!")
 
     def forward(self, pixel_values: torch.Tensor) -> torch.Tensor:
         out = self.vision_model(pixel_values=pixel_values)

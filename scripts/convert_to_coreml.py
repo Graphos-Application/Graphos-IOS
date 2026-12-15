@@ -93,6 +93,29 @@ def patch_safe_fp16_layernorm(module: nn.Module, scale: float = 16.0) -> int:
     return replaced
 
 
+class SafeFP16GELUTanh(nn.Module):
+    """Exact FP16/ANE-safe GELU(approximate='tanh'): clamps tanh input to [-6, 6] so xc^3 <= 216 << 65,504.
+    In SO400M-384 Vision (layers 9, 20-26), 46k+ fc1 activations exceed |x|>40 (up to 319.2 -> 319^3=32.5M),
+    overflowing Core ML FP16 gelu(TANH_APPROXIMATION). For |x|>=6, tanh(...) = +/-1.0 to 9 digits, so clamping
+    only the tanh argument is mathematically bit-exact everywhere while remaining 100% Apple Neural Engine FP16."""
+
+    def forward(self, x: torch.Tensor) -> torch.Tensor:
+        xc = torch.clamp(x, -6.0, 6.0)
+        inner = 0.7978845608 * (xc + 0.044715 * (xc * xc * xc))
+        return 0.5 * x * (1.0 + torch.tanh(inner))
+
+
+def patch_safe_fp16_gelu(module: nn.Module) -> int:
+    replaced = 0
+    for name, child in list(module.named_children()):
+        if "GELU" in type(child).__name__ or name == "activation_fn":
+            setattr(module, name, SafeFP16GELUTanh())
+            replaced += 1
+        else:
+            replaced += patch_safe_fp16_gelu(child)
+    return replaced
+
+
 class ImageEncoderWrapper(nn.Module):
     def __init__(self, vision_model, use_safe_fp16_ln: bool = False):
         super().__init__()
@@ -103,7 +126,8 @@ class ImageEncoderWrapper(nn.Module):
                 inner.head.attention = CoreMLFriendlyMHA(inner.head.attention)
         if use_safe_fp16_ln:
             n_ln = patch_safe_fp16_layernorm(self.vision_model, scale=16.0)
-            print(f"   Patched {n_ln} Vision LayerNorms with SafeFP16LayerNorm(scale=16.0) for ANE FP16!")
+            n_gelu = patch_safe_fp16_gelu(self.vision_model)
+            print(f"   Patched {n_ln} Vision LayerNorms (scale=16.0) + {n_gelu} GELUs (SafeFP16GELUTanh) for ANE FP16!")
 
     def forward(self, pixel_values: torch.Tensor) -> torch.Tensor:
         out = self.vision_model(pixel_values=pixel_values)
@@ -117,7 +141,8 @@ class TextEncoderWrapper(nn.Module):
         self.text_model = text_model
         if use_safe_fp16_ln:
             n_ln = patch_safe_fp16_layernorm(self.text_model, scale=8.0)
-            print(f"   Patched {n_ln} Text LayerNorms with SafeFP16LayerNorm(scale=8.0) for ANE FP16!")
+            n_gelu = patch_safe_fp16_gelu(self.text_model)
+            print(f"   Patched {n_ln} Text LayerNorms (scale=8.0) + {n_gelu} GELUs (SafeFP16GELUTanh) for ANE FP16!")
 
     def forward(self, input_ids: torch.Tensor) -> torch.Tensor:
         out = self.text_model(input_ids=input_ids)

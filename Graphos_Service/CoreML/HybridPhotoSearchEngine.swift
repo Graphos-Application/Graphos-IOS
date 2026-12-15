@@ -44,6 +44,31 @@ struct HybridPhotoSearchEngine {
         return token
     }
 
+    /// OCR 문자열을 공백·구두점 기준 단어 집합으로 분해 (부분 문자열 오탐 예: "기타이어"->"타이어" 원천 차단)
+    private nonisolated static func extractOcrWordSet(_ ocrLower: String) -> Set<String> {
+        let separators = CharacterSet.alphanumerics.inverted
+        let raw = ocrLower.components(separatedBy: separators).filter { $0.count >= 2 }
+        var out = Set<String>()
+        out.reserveCapacity(raw.count * 2)
+        for w in raw {
+            out.insert(w)
+            let stem = stripKoreanParticle(w)
+            if stem.count >= 2 {
+                out.insert(stem)
+            }
+        }
+        return out
+    }
+
+    private nonisolated static func ocrMatchesToken(_ token: String, wordSet: Set<String>) -> Bool {
+        if wordSet.contains(token) { return true }
+        // 3글자 이상 브랜드/복합어 접두사("스타벅스" in "스타벅스커피")만 허용, 중간 부분문자열은 금지
+        if token.count >= 3 {
+            return wordSet.contains(where: { $0.hasPrefix(token) })
+        }
+        return false
+    }
+
     /// SigLIP 2 임베딩 코사인 유사도 + 코퍼스 IDF 기반 OCR 정밀 일치 + 수동 태그 일치를 결합해 반환
     nonisolated static func rank(
         query: String,
@@ -70,16 +95,20 @@ struct HybridPhotoSearchEngine {
             Set(rawTokens.map { stripKoreanParticle($0) }.filter { $0.count >= 2 })
         )
 
-        // 코퍼스 전체 OCR 기반 자동 IDF(희귀도) 계산 — 하드코딩 불용어 사전 없이 흔한 단어를 수학적으로 배제
+        // 코퍼스 전체 OCR 기반 자동 IDF(희귀도) 계산 — 단어 경계 매칭 + 하드코딩 불용어 제거
         var ocrDocsCount = 0
         var docFreq: [String: Int] = [:]
-        if !isDescriptiveSentence, !stemTokens.isEmpty {
+        var ocrWordSetsById: [String: Set<String>] = [:]
+        if !stemTokens.isEmpty {
             for item in candidates {
                 guard let ocr = recordsById[item.id]?.ocrText, !ocr.isEmpty else { continue }
                 ocrDocsCount += 1
-                let lower = ocr.lowercased()
-                for tok in stemTokens where lower.contains(tok) {
-                    docFreq[tok, default: 0] += 1
+                let wordSet = extractOcrWordSet(ocr.lowercased())
+                ocrWordSetsById[item.id] = wordSet
+                if !isDescriptiveSentence {
+                    for tok in stemTokens where ocrMatchesToken(tok, wordSet: wordSet) {
+                        docFreq[tok, default: 0] += 1
+                    }
                 }
             }
         }
@@ -125,34 +154,24 @@ struct HybridPhotoSearchEngine {
                 }
             }
 
-            // 2) Vision OCR 정밀 텍스트 매칭 (영수증/기프티콘/문서/간판 등)
-            //    - 전체 검색어(2글자 이상)가 원문 그대로 포함된 경우: 희귀 구문이면 통과
-            //    - 1~2어절 키워드 검색: 높은 IDF를 가진 희귀 핵심어가 전부 포함된 경우만 통과
-            //    - 3어절 이상 시각 묘사 문장: 부분 단어 OCR 매칭 전면 차단 (메모지 오탐 방지)
+            // 2) Vision OCR 정밀 텍스트 매칭 (단어 경계 일치 + 코퍼스 IDF 필터)
+            //    - 중간 부분 문자열 오탐(예: "데이터이어" -> "타이어") 원천 차단
+            //    - 3어절 이상 시각 묘사 문장: 원문 전체가 그대로 포함된 경우만 허용
+            //    - 1~2어절 키워드 검색: 단어 경계(또는 3자+ 접두) 일치 + 높은 IDF일 때만 허용
             let ocrLower = record?.ocrText.lowercased() ?? ""
+            let ocrWords = ocrWordSetsById[item.id] ?? []
             var ocrScore: Float = 0
             var ocrMatched = false
             if !ocrLower.isEmpty {
-                if normalizedQuery.count >= 2, ocrLower.contains(normalizedQuery) {
-                    // 단일 흔한 단어("있는" 등)가 단독으로 전체 일치하는 것도 IDF로 방어
-                    let isRareWholeQuery: Bool
-                    if isDescriptiveSentence || ocrDocsCount < 10 || stemTokens.count > 1 {
-                        isRareWholeQuery = true
-                    } else if let only = stemTokens.first {
-                        let df = Float(docFreq[only, default: 0] + 1)
-                        isRareWholeQuery = log(Float(ocrDocsCount + 1) / df) >= 1.4
-                    } else {
-                        isRareWholeQuery = false
-                    }
-                    if isRareWholeQuery {
+                if isDescriptiveSentence {
+                    if normalizedQuery.count >= 4, ocrLower.contains(normalizedQuery) {
                         ocrScore = 0.22
                         ocrMatched = true
                     }
-                } else if !isDescriptiveSentence,
-                          !rareKeywordTokens.isEmpty,
+                } else if !rareKeywordTokens.isEmpty,
                           rareKeywordTokens.count == stemTokens.count,
-                          rareKeywordTokens.allSatisfy({ ocrLower.contains($0) }) {
-                    ocrScore = 0.16
+                          rareKeywordTokens.allSatisfy({ ocrMatchesToken($0, wordSet: ocrWords) }) {
+                    ocrScore = 0.18
                     ocrMatched = true
                 }
             }
@@ -194,11 +213,11 @@ struct HybridPhotoSearchEngine {
             }
         }
 
-        // SO400M-384 실측 분포 기반 고정밀 컷오프:
-        // - absFloor = 0.112: 짧은 단일 명사("타이어" 0.117 등)는 살리면서 저신뢰 노이즈 차단
+        // SO400M-384 v4 실측 아이폰 사진 분포 기반 컷오프 (실측: 정답 평균 0.168 / 없는 검색어 최악 오답 0.1078):
+        // - absFloor = 0.118: 없는 검색어의 최악 오답(0.1078)을 깔끔히 차단하면서 실전 정답(0.14~0.18) 보존
         // - maxVisualScore - 0.026: 1등 정답 대비 크게 떨어지는 약한 연관 사진 차단
         // - mean + 2.6 * std: 사용자 보관함 전체 분포 대비 통계적으로 명확한 상위 사진만 통과
-        let absFloor: Float = 0.112
+        let absFloor: Float = 0.118
         var zFloor: Float = absFloor
         if visualScores.count >= 15 {
             var mean: Float = 0

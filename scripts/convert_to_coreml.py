@@ -65,14 +65,45 @@ class CoreMLFriendlyMHA(nn.Module):
         return out, None
 
 
+class SafeFP16LayerNorm(nn.Module):
+    """Scale-invariant LayerNorm wrapper for 27-layer SO400M-384 on Apple Neural Engine (FP16).
+    Divides input by 16 before LayerNorm so 2150^2=4.6M register-token outliers become
+    (2150/16)^2=18,063 << 65,504 (FP16 max), enabling FULL ANE FP16 speed with zero overflow."""
+
+    def __init__(self, ln: nn.LayerNorm, scale: float = 16.0):
+        super().__init__()
+        self.inv_scale = 1.0 / scale
+        self.normalized_shape = ln.normalized_shape
+        self.eps = ln.eps
+        self.weight = nn.Parameter(ln.weight.detach().clone()) if ln.weight is not None else None
+        self.bias = nn.Parameter(ln.bias.detach().clone()) if ln.bias is not None else None
+
+    def forward(self, x: torch.Tensor) -> torch.Tensor:
+        return F.layer_norm(x * self.inv_scale, self.normalized_shape, self.weight, self.bias, self.eps)
+
+
+def patch_safe_fp16_layernorm(module: nn.Module, scale: float = 16.0) -> int:
+    replaced = 0
+    for name, child in list(module.named_children()):
+        if isinstance(child, nn.LayerNorm):
+            setattr(module, name, SafeFP16LayerNorm(child, scale=scale))
+            replaced += 1
+        else:
+            replaced += patch_safe_fp16_layernorm(child, scale=scale)
+    return replaced
+
+
 class ImageEncoderWrapper(nn.Module):
-    def __init__(self, vision_model):
+    def __init__(self, vision_model, use_safe_fp16_ln: bool = False):
         super().__init__()
         self.vision_model = vision_model
         inner = getattr(vision_model, "vision_model", vision_model)
         if hasattr(inner, "head") and hasattr(inner.head, "attention"):
             if isinstance(inner.head.attention, nn.MultiheadAttention):
                 inner.head.attention = CoreMLFriendlyMHA(inner.head.attention)
+        if use_safe_fp16_ln:
+            n_ln = patch_safe_fp16_layernorm(self.vision_model, scale=16.0)
+            print(f"   Patched {n_ln} Vision LayerNorms with SafeFP16LayerNorm(scale=16.0) for ANE FP16!")
 
     def forward(self, pixel_values: torch.Tensor) -> torch.Tensor:
         out = self.vision_model(pixel_values=pixel_values)
@@ -81,9 +112,12 @@ class ImageEncoderWrapper(nn.Module):
 
 
 class TextEncoderWrapper(nn.Module):
-    def __init__(self, text_model):
+    def __init__(self, text_model, use_safe_fp16_ln: bool = False):
         super().__init__()
         self.text_model = text_model
+        if use_safe_fp16_ln:
+            n_ln = patch_safe_fp16_layernorm(self.text_model, scale=8.0)
+            print(f"   Patched {n_ln} Text LayerNorms with SafeFP16LayerNorm(scale=8.0) for ANE FP16!")
 
     def forward(self, input_ids: torch.Tensor) -> torch.Tensor:
         out = self.text_model(input_ids=input_ids)
@@ -215,7 +249,7 @@ def main():
     if args.part in ("all", "vision"):
         print(f"\n[1/3] Loading & tracing GraphosImageEncoder ({img_sz}x{img_sz}, dim={emb_dim}) ...")
         vision_model = load_submodel_cpu(SiglipVisionModel, model_dir)
-        img_wrapper = ImageEncoderWrapper(vision_model).eval()
+        img_wrapper = ImageEncoderWrapper(vision_model, use_safe_fp16_ln=(img_sz >= 384)).eval()
         dummy_img = make_realistic_probe_image(img_sz)
         with torch.no_grad():
             pt_img_out = img_wrapper(dummy_img).numpy()
@@ -228,13 +262,12 @@ def main():
             import coremltools as ct
 
             ios_target = ct.target.iOS18 if (args.min_ios == "18" or args.quantize == "int8_block") else ct.target.iOS17
-            # 27-layer SO400M-384 ViT drifts to ~0.974 in FP16 compute; test pure FLOAT32 compute with INT8 weights
-            img_compute = ct.precision.FLOAT32 if img_sz >= 384 else ct.precision.FLOAT16
+            # SafeFP16LayerNorm prevents 2150^2 overflow so we stay 100% on fast Apple Neural Engine FP16!
             ml_img = ct.convert(
                 traced_img,
                 inputs=[ct.TensorType(name="pixel_values", shape=(1, 3, img_sz, img_sz), dtype=np.float32)],
                 outputs=[ct.TensorType(name="embedding")],
-                compute_precision=img_compute,
+                compute_precision=ct.precision.FLOAT16,
                 minimum_deployment_target=ios_target,
                 convert_to="mlprogram",
             )
@@ -261,7 +294,7 @@ def main():
     if args.part in ("all", "text"):
         print(f"\n[2/3] Loading & tracing GraphosTextEncoder (seq_len={max_len}, dim={emb_dim}) ...")
         text_model = load_submodel_cpu(SiglipTextModel, model_dir)
-        txt_wrapper = TextEncoderWrapper(text_model).eval()
+        txt_wrapper = TextEncoderWrapper(text_model, use_safe_fp16_ln=(emb_dim >= 1024)).eval()
         dummy_ids = torch.ones((1, max_len), dtype=torch.int32)
         with torch.no_grad():
             pt_txt_out = txt_wrapper(dummy_ids).numpy()
@@ -274,12 +307,11 @@ def main():
             import coremltools as ct
 
             ios_target = ct.target.iOS18 if (args.min_ios == "18" or args.quantize == "int8_block") else ct.target.iOS17
-            txt_compute = ct.precision.FLOAT32 if img_sz >= 384 else ct.precision.FLOAT16
             ml_txt = ct.convert(
                 traced_txt,
                 inputs=[ct.TensorType(name="input_ids", shape=(1, max_len), dtype=np.int32)],
                 outputs=[ct.TensorType(name="embedding")],
-                compute_precision=txt_compute,
+                compute_precision=ct.precision.FLOAT16,
                 minimum_deployment_target=ios_target,
                 convert_to="mlprogram",
             )

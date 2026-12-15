@@ -10,6 +10,7 @@ struct SearchingView: View {
     @FocusState.Binding var isTextFieldFocused: Bool
     @State private var recentQueries: [String] = []
     @State private var activeQuery: String = ""
+    @State private var showScoreBadges: Bool = true
 
     // IdleView와 동일한 1.5pt 정사각 3열 간격으로 통일
     private let gridSpacing: CGFloat = 1.5
@@ -178,13 +179,27 @@ struct SearchingView: View {
                                 .foregroundColor(.secondary)
                                 .lineLimit(1)
                             Spacer()
+                            Button {
+                                showScoreBadges.toggle()
+                            } label: {
+                                Text(showScoreBadges ? "점수 숨기기" : "점수 보기")
+                                    .font(.caption.weight(.medium))
+                                    .foregroundColor(.accentColor)
+                            }
                         }
                         .padding(.horizontal, 16)
                         .padding(.vertical, 10)
 
                         LazyVGrid(columns: columns, spacing: gridSpacing) {
                             ForEach(results) { photo in
-                                PhotoGridCell(photo: photo, size: cellSide)
+                                ZStack(alignment: .topLeading) {
+                                    PhotoGridCell(photo: photo, size: cellSide)
+                                    if showScoreBadges, let hit = mainViewModel.lastSearchHitsById[photo.id] {
+                                        searchHitBadge(hit)
+                                            .padding(4)
+                                            .allowsHitTesting(false)
+                                    }
+                                }
                             }
                         }
                         .padding(.bottom, geometry.safeAreaInsets.bottom + 12)
@@ -196,6 +211,27 @@ struct SearchingView: View {
         } else {
             discoveryHome
         }
+    }
+
+    private func searchHitBadge(_ hit: HybridPhotoSearchEngine.SearchHit) -> some View {
+        let label: String
+        let tint: Color
+        if hit.ocrMatched {
+            label = String(format: "OCR · %.2f", hit.visualScore)
+            tint = .orange
+        } else if hit.tagMatched {
+            label = String(format: "TAG · %.2f", hit.visualScore)
+            tint = .purple
+        } else {
+            label = String(format: "AI %.3f", hit.visualScore)
+            tint = .blue
+        }
+        return Text(label)
+            .font(.system(size: 9, weight: .bold, design: .monospaced))
+            .foregroundColor(.white)
+            .padding(.horizontal, 5)
+            .padding(.vertical, 2)
+            .background(tint.opacity(0.85), in: Capsule())
     }
 
     private var indexingStatusBanner: some View {

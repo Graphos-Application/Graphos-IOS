@@ -29,6 +29,7 @@ class MainViewModel: ObservableObject {
     @Published var displayPhotos: [DisplayPhoto] = []
     @Published var indexedRecords: [String: IndexedPhotoRecord] = [:]
     @Published var searchingPhotos: [DisplayPhoto]? = nil
+    @Published var lastSearchHitsById: [String: HybridPhotoSearchEngine.SearchHit] = [:]
     @Published var editingPhoto: DisplayPhoto? = nil
     @Published var photoDetailContext: PhotoDetailContext? = nil
     // nil이면 "검색 결과 없음", 값이 있으면 Apple Intelligence 상태 때문에 검색 자체가
@@ -376,6 +377,7 @@ class MainViewModel: ObservableObject {
             }.value
 
             searchingPhotos = hits.compactMap { photosById[$0.photoId] }
+            lastSearchHitsById = Dictionary(uniqueKeysWithValues: hits.map { ($0.photoId, $0) })
             isSearching = false
             return
         }
@@ -392,6 +394,7 @@ class MainViewModel: ObservableObject {
             )
         }.value
         let directMatches = directHits.compactMap { photosById[$0.photoId] }
+        lastSearchHitsById = Dictionary(uniqueKeysWithValues: directHits.map { ($0.photoId, $0) })
 
         let availability = appleIntelligenceManager.checkAvailability()
         guard availability == .available else {
@@ -423,6 +426,7 @@ class MainViewModel: ObservableObject {
 
     func resetSearch(){
         searchingPhotos = nil
+        lastSearchHitsById = [:]
         searchUnavailableStatus = nil
         isSearching = false
     }

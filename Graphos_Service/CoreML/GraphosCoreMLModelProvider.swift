@@ -80,16 +80,37 @@ final class GraphosCoreMLModelProvider: @unchecked Sendable {
     private(set) var maxSequenceLength: Int = 64
     private(set) var modelSignature: String = "none"
 
+    private nonisolated func readMetadataSnapshot() -> (
+        isAvailable: Bool,
+        imageSize: Int,
+        embeddingDim: Int,
+        maxSeq: Int,
+        imgURL: URL?,
+        txtURL: URL?,
+        tokURL: URL?
+    ) {
+        ensureMetadataLoaded()
+        stateLock.lock()
+        defer { stateLock.unlock() }
+        return (
+            bundleAssetsPresent,
+            imageSize,
+            embeddingDim,
+            maxSequenceLength,
+            cachedImageURL,
+            cachedTextURL,
+            cachedTokenizerURL
+        )
+    }
+
     /// 앱 시작 시 번들 파일 존재 + 초경량 메타데이터(<200B)만 확인
     nonisolated var isAvailable: Bool {
-        ensureMetadataLoaded()
-        return bundleAssetsPresent
+        readMetadataSnapshot().isAvailable
     }
 
     /// 경량 ANE 모델(Base-256 / Base-384, <=768d, 각 ~150MB)은 두 인코더를 RAM에 동시 상주 가능
     nonisolated var isCompactModel: Bool {
-        ensureMetadataLoaded()
-        return embeddingDim <= 768
+        readMetadataSnapshot().embeddingDim <= 768
     }
 
     private nonisolated init() {
@@ -194,18 +215,27 @@ final class GraphosCoreMLModelProvider: @unchecked Sendable {
         self.bundleAssetsPresent = true
     }
 
-    /// heavyModelLock(대형) 또는 stateLock(경량) 하에서 이미지 인코더 획득
-    private nonisolated func obtainImageModelLocked() throws -> MLModel {
+    /// heavyModelLock(대형) 또는 imageInferenceLock(경량) 하에서 호출.
+    /// 제3자 사후 검증(P0) 수정: 디스크/ANE 로드 및 resolveCompiledURL을 stateLock 밖에서 수행해 재진입 데드락 원천 제거!
+    private nonisolated func obtainImageModel(isHeavy: Bool) throws -> MLModel {
+        stateLock.lock()
         if let existing = self.imageModel {
+            stateLock.unlock()
             return existing
         }
         guard let imgURL = cachedImageURL else {
+            stateLock.unlock()
             throw GraphosCoreMLError.modelNotBundled
         }
-        if self.embeddingDim >= 1024 {
+        if isHeavy {
             self.textModel = nil
         }
+        stateLock.unlock()
+
+        // stateLock을 잡지 않고 컴파일/로드 수행 -> 데드락 및 캐시/반대편 인코더 블로킹 완전 제거
         let loadedImg = try loadMLModel(at: imgURL, isImage: true)
+
+        stateLock.lock()
         if let pixelConstraint = loadedImg.modelDescription.inputDescriptionsByName["pixel_values"]?.multiArrayConstraint,
            pixelConstraint.shape.count >= 4 {
             self.imageSize = pixelConstraint.shape[2].intValue
@@ -215,57 +245,77 @@ final class GraphosCoreMLModelProvider: @unchecked Sendable {
             self.embeddingDim = lastDim.intValue
         }
         self.imageModel = loadedImg
+        stateLock.unlock()
         return loadedImg
     }
 
-    /// heavyModelLock(대형) 또는 stateLock(경량) 하에서 텍스트 인코더+토크나이저 획득
-    private nonisolated func obtainTextModelAndTokenizerLocked() throws -> (MLModel, GraphosBPETokenizer) {
-        if self.embeddingDim >= 1024 {
+    /// heavyModelLock(대형) 또는 textInferenceLock(경량) 하에서 호출 (stateLock 비점유 로드)
+    private nonisolated func obtainTextModelAndTokenizer(isHeavy: Bool) throws -> (MLModel, GraphosBPETokenizer) {
+        stateLock.lock()
+        if isHeavy {
             self.imageModel = nil
         }
+        let existingTok = self.tokenizer
+        let existingTxt = self.textModel
+        let tokURL = self.cachedTokenizerURL
+        let txtURL = self.cachedTextURL
+        stateLock.unlock()
+
         let loadedTok: GraphosBPETokenizer
-        if let existingTok = self.tokenizer {
+        if let existingTok {
             loadedTok = existingTok
         } else {
-            guard let tokURL = cachedTokenizerURL else {
+            guard let tokURL else {
                 throw GraphosCoreMLError.modelNotBundled
             }
-            loadedTok = try GraphosBPETokenizer(contentsOf: tokURL)
-            self.tokenizer = loadedTok
+            let parsedTok = try GraphosBPETokenizer(contentsOf: tokURL)
+            stateLock.lock()
+            self.tokenizer = parsedTok
+            stateLock.unlock()
+            loadedTok = parsedTok
         }
 
         let loadedTxt: MLModel
-        if let existingTxt = self.textModel {
+        if let existingTxt {
             loadedTxt = existingTxt
         } else {
-            guard let txtURL = cachedTextURL else {
+            guard let txtURL else {
                 throw GraphosCoreMLError.modelNotBundled
             }
-            loadedTxt = try loadMLModel(at: txtURL, isImage: false)
-            if let idsConstraint = loadedTxt.modelDescription.inputDescriptionsByName["input_ids"]?.multiArrayConstraint,
+            let compiledTxt = try loadMLModel(at: txtURL, isImage: false)
+            stateLock.lock()
+            if let idsConstraint = compiledTxt.modelDescription.inputDescriptionsByName["input_ids"]?.multiArrayConstraint,
                idsConstraint.shape.count >= 2 {
                 self.maxSequenceLength = idsConstraint.shape[1].intValue
             }
-            self.textModel = loadedTxt
+            self.textModel = compiledTxt
+            stateLock.unlock()
+            loadedTxt = compiledTxt
         }
         return (loadedTxt, loadedTok)
     }
 
     nonisolated func unloadImageModel() {
-        ensureMetadataLoaded()
-        if embeddingDim >= 1024 {
+        let snap = readMetadataSnapshot()
+        if snap.embeddingDim >= 1024 {
             heavyModelLock.lock()
-            self.imageModel = nil
-            heavyModelLock.unlock()
-        } else {
             stateLock.lock()
             self.imageModel = nil
             stateLock.unlock()
+            heavyModelLock.unlock()
+        } else {
+            imageInferenceLock.lock()
+            stateLock.lock()
+            self.imageModel = nil
+            stateLock.unlock()
+            imageInferenceLock.unlock()
         }
     }
 
     nonisolated func unloadAllModels() {
         heavyModelLock.lock()
+        imageInferenceLock.lock()
+        textInferenceLock.lock()
         stateLock.lock()
         self.imageModel = nil
         self.textModel = nil
@@ -274,55 +324,48 @@ final class GraphosCoreMLModelProvider: @unchecked Sendable {
         self.queryCacheOrder.removeAll()
         self.cachedDocumentPrototype = nil
         stateLock.unlock()
+        textInferenceLock.unlock()
+        imageInferenceLock.unlock()
         heavyModelLock.unlock()
     }
 
     /// CGImage (+ zero-copy EXIF orientation) -> vDSP SIMD 전처리(락 밖 실행) -> ANE 추론 -> L2 정규화 임베딩
     nonisolated func encodeImage(_ cgImage: CGImage, orientation: CGImagePropertyOrientation = .up) throws -> [Float] {
-        ensureMetadataLoaded()
-        let size = self.imageSize
+        let snap = readMetadataSnapshot()
+        guard snap.isAvailable else { throw GraphosCoreMLError.modelNotBundled }
+        let isHeavy = snap.embeddingDim >= 1024
+
         // CPU 전처리(리사이즈+EXIF 회전+vDSP 정규화)를 락 밖에서 수행해 다음 배치 디코드/추론과 완전 오버랩
         let pixelArray = try autoreleasepool {
-            try makeNormalizedPixelArray(from: cgImage, size: size, orientation: orientation)
+            try makeNormalizedPixelArray(from: cgImage, size: snap.imageSize, orientation: orientation)
         }
 
-        if embeddingDim >= 1024 {
+        let runWithModel: (MLModel) throws -> [Float] = { model in
+            let provider = try MLDictionaryFeatureProvider(dictionary: [
+                "pixel_values": MLFeatureValue(multiArray: pixelArray)
+            ])
+            let output = try model.prediction(from: provider)
+            guard let multiArray = output.featureValue(for: "embedding")?.multiArrayValue else {
+                throw GraphosCoreMLError.missingOutputEmbedding
+            }
+            return self.l2Normalize(self.extractFloatVector(from: multiArray))
+        }
+
+        if isHeavy {
             // 대형 모델: 언로드/로드/추론을 단일 락 안에서 직렬화해 SO400M OOM 레이스 원천 차단
             heavyModelLock.lock()
             defer { heavyModelLock.unlock() }
             return try autoreleasepool {
-                let model = try obtainImageModelLocked()
-                let provider = try MLDictionaryFeatureProvider(dictionary: [
-                    "pixel_values": MLFeatureValue(multiArray: pixelArray)
-                ])
-                let output = try model.prediction(from: provider)
-                guard let multiArray = output.featureValue(for: "embedding")?.multiArrayValue else {
-                    throw GraphosCoreMLError.missingOutputEmbedding
-                }
-                return l2Normalize(extractFloatVector(from: multiArray))
+                let model = try obtainImageModel(isHeavy: true)
+                return try runWithModel(model)
             }
         } else {
             // 경량 모델: 이미지 전용 락만 사용 -> 검색(TextEncoder)과 완전 독립 병렬 실행
             imageInferenceLock.lock()
             defer { imageInferenceLock.unlock() }
             return try autoreleasepool {
-                stateLock.lock()
-                let model: MLModel
-                do {
-                    model = try obtainImageModelLocked()
-                    stateLock.unlock()
-                } catch {
-                    stateLock.unlock()
-                    throw error
-                }
-                let provider = try MLDictionaryFeatureProvider(dictionary: [
-                    "pixel_values": MLFeatureValue(multiArray: pixelArray)
-                ])
-                let output = try model.prediction(from: provider)
-                guard let multiArray = output.featureValue(for: "embedding")?.multiArrayValue else {
-                    throw GraphosCoreMLError.missingOutputEmbedding
-                }
-                return l2Normalize(extractFloatVector(from: multiArray))
+                let model = try obtainImageModel(isHeavy: false)
+                return try runWithModel(model)
             }
         }
     }
@@ -542,24 +585,20 @@ final class GraphosCoreMLModelProvider: @unchecked Sendable {
             }
         }
 
-        if embeddingDim >= 1024 {
+        let snap = readMetadataSnapshot()
+        guard snap.isAvailable else { throw GraphosCoreMLError.modelNotBundled }
+        let isHeavy = snap.embeddingDim >= 1024
+
+        if isHeavy {
             heavyModelLock.lock()
             defer { heavyModelLock.unlock() }
-            let (model, tok) = try obtainTextModelAndTokenizerLocked()
+            let (model, tok) = try obtainTextModelAndTokenizer(isHeavy: true)
             return try runInference(model, tok)
         } else {
             textInferenceLock.lock()
             defer { textInferenceLock.unlock() }
-            stateLock.lock()
-            let pair: (MLModel, GraphosBPETokenizer)
-            do {
-                pair = try obtainTextModelAndTokenizerLocked()
-                stateLock.unlock()
-            } catch {
-                stateLock.unlock()
-                throw error
-            }
-            return try runInference(pair.0, pair.1)
+            let (model, tok) = try obtainTextModelAndTokenizer(isHeavy: false)
+            return try runInference(model, tok)
         }
     }
 
@@ -602,11 +641,13 @@ final class GraphosCoreMLModelProvider: @unchecked Sendable {
         case .right:
             ctx.translateBy(x: 0, y: s); ctx.rotate(by: -.pi / 2)
         case .rightMirrored:
-            ctx.translateBy(x: s, y: s); ctx.rotate(by: -.pi / 2); ctx.scaleBy(x: 1, y: -1)
+            // EXIF 7: (x,y) -> (y,x) : raw TL(0,s) -> BR(s,0), raw TR(s,s) -> TR(s,s)
+            ctx.rotate(by: .pi / 2); ctx.scaleBy(x: 1, y: -1)
         case .left:
             ctx.translateBy(x: s, y: 0); ctx.rotate(by: .pi / 2)
         case .leftMirrored:
-            ctx.translateBy(x: 0, y: 0); ctx.rotate(by: .pi / 2); ctx.scaleBy(x: 1, y: -1)
+            // EXIF 5: (x,y) -> (s-y, s-x) : raw TL(0,s) -> TL(0,s), raw TR(s,s) -> BL(0,0)
+            ctx.translateBy(x: s, y: s); ctx.rotate(by: -.pi / 2); ctx.scaleBy(x: 1, y: -1)
         @unknown default:
             break
         }

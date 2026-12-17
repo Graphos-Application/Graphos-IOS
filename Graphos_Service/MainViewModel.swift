@@ -49,6 +49,7 @@ class MainViewModel: ObservableObject {
     @Published var remainingToIndexCount: Int = 0
 
     private var indexingTask: Task<Void, Never>? = nil
+    private var activeIndexingRunID: UUID? = nil
     private var pauseIndexingUntil: Date = .distantPast
     private var photoIndexById: [String: Int] = [:]
     private var cachedTopLibraryTags: [(tag: String, count: Int)] = []
@@ -245,11 +246,18 @@ class MainViewModel: ObservableObject {
         let maxConcurrent = coreMLActive ? (isCompactCoreML ? 2 : 1) : 4
         let dbFlushBatchSize = 10
 
+        let runID = UUID()
+        activeIndexingRunID = runID
+
         indexingTask = Task { @MainActor [weak self] in
             guard let self else { return }
             var pendingDbWrites: [IndexedPhotoRecord] = []
             pendingDbWrites.reserveCapacity(dbFlushBatchSize)
+            var localRemaining = self.remainingToIndexCount
+            var localIndexed = self.indexedPhotoCount
+            var lastProgressPublish = CFAbsoluteTimeGetCurrent()
 
+            @MainActor
             func flushDbWrites() async {
                 guard !pendingDbWrites.isEmpty else { return }
                 let toWrite = pendingDbWrites
@@ -257,10 +265,23 @@ class MainViewModel: ObservableObject {
                 await indexStorage.upsertRecordsBatch(toWrite)
             }
 
+            @MainActor
+            func publishProgressIfNeeded(force: Bool = false) {
+                let now = CFAbsoluteTimeGetCurrent()
+                if force || localRemaining == 0 || (now - lastProgressPublish) >= 0.25 {
+                    self.remainingToIndexCount = localRemaining
+                    self.indexedPhotoCount = localIndexed
+                    lastProgressPublish = now
+                }
+            }
+
             defer {
-                self.indexingTask = nil
-                self.isBackgroundIndexing = false
-                if self.remainingToIndexCount == 0 {
+                if self.activeIndexingRunID == runID {
+                    self.indexingTask = nil
+                    self.activeIndexingRunID = nil
+                    self.isBackgroundIndexing = false
+                }
+                if !Task.isCancelled && localRemaining == 0 {
                     if !isCompactCoreML {
                         GraphosCoreMLModelProvider.shared.unloadImageModel()
                     }
@@ -312,20 +333,6 @@ class MainViewModel: ObservableObject {
 
             let firstBatch = popBatch()
             var prefetchedTask: Task<[(PrefetchItem, LoadedPhotoFrame?)], Never>? = firstBatch.isEmpty ? nil : startPrefetch(firstBatch)
-
-            var localRemaining = self.remainingToIndexCount
-            var localIndexed = self.indexedPhotoCount
-            var lastProgressPublish = CFAbsoluteTimeGetCurrent()
-
-            @MainActor
-            func publishProgressIfNeeded(force: Bool = false) {
-                let now = CFAbsoluteTimeGetCurrent()
-                if force || localRemaining == 0 || (now - lastProgressPublish) >= 0.25 {
-                    self.remainingToIndexCount = localRemaining
-                    self.indexedPhotoCount = localIndexed
-                    lastProgressPublish = now
-                }
-            }
 
             while let activePrefetch = prefetchedTask, !Task.isCancelled {
                 // 사용자가 검색 중이거나 직전 검색 직후에는 대형 모델 메모리 충돌 방지를 위해 잠시 양보
@@ -379,10 +386,13 @@ class MainViewModel: ObservableObject {
                             )
                             self.indexedRecords[result.id] = record
                             pendingDbWrites.append(record)
+                            localRemaining = max(0, localRemaining - 1)
+                            localIndexed = min(self.totalPhotoCount, localIndexed + 1)
+                        } else if !Task.isCancelled {
+                            // 취소로 인한 nil은 미완료로 유지해 BGProcessingTask가 이어서 처리하도록 보호
+                            localRemaining = max(0, localRemaining - 1)
+                            localIndexed = min(self.totalPhotoCount, localIndexed + 1)
                         }
-
-                        localRemaining = max(0, localRemaining - 1)
-                        localIndexed = min(self.totalPhotoCount, localIndexed + 1)
                     }
                 }
 
@@ -398,6 +408,7 @@ class MainViewModel: ObservableObject {
                 }
             }
 
+            prefetchedTask?.cancel()
             await flushDbWrites()
             publishProgressIfNeeded(force: true)
         }
@@ -412,10 +423,9 @@ class MainViewModel: ObservableObject {
         case .background:
             if remainingToIndexCount > 0 || isBackgroundIndexing {
                 // 1) 홈 화면 전환 직후 iOS 백그라운드 연장 시간 동안 인덱싱 계속 진행
+                // 제3자 사후 검증(P1-5): onExpire에서는 cancel()만 호출하고 indexingTask 정리는 defer(runID 가드)에 일임
                 BackgroundIndexingCoordinator.shared.beginForegroundContinuationTask { [weak self] in
                     self?.indexingTask?.cancel()
-                    self?.indexingTask = nil
-                    self?.isBackgroundIndexing = false
                     GraphosCoreMLModelProvider.shared.unloadImageModel()
                 }
                 // 2) 연장 시간 종료 후에도 iOS 유휴/충전 시간에 이어서 완료되도록 BGProcessingTask 예약

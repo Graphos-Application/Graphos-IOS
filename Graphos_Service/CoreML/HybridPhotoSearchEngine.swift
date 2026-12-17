@@ -84,14 +84,14 @@ struct HybridPhotoSearchEngine {
         return token
     }
 
-    private nonisolated static func normalizeForMatching(_ s: String) -> String {
+    nonisolated static func normalizeForMatching(_ s: String) -> String {
         s.precomposedStringWithCompatibilityMapping // NFKC: 전각 ３Ｄ/ＡＢＣ -> 3d/abc 통일
             .trimmingCharacters(in: .whitespacesAndNewlines)
             .lowercased()
     }
 
-    /// OCR 문자열을 단어 집합(원형 + 안전 조사제거형)과 공백제거 컴팩트 문자열로 분해
-    private nonisolated static func extractOcrWordSet(_ ocrNorm: String) -> Set<String> {
+    /// OCR 문자열을 단어 집합(원형 + 안전 조사제거형)으로 분해 (IndexedPhotoRecord 생성 시 1회 캐싱)
+    nonisolated static func extractOcrWordSet(_ ocrNorm: String) -> Set<String> {
         let separators = CharacterSet.alphanumerics.inverted
         let raw = ocrNorm.components(separatedBy: separators).filter { $0.count >= 2 }
         var out = Set<String>()
@@ -165,20 +165,15 @@ struct HybridPhotoSearchEngine {
         // 복합어 띄어쓰기 불일치 해결용 공백 제거 쿼리 ("3d 프린터" -> "3d프린터", "아이스 아메리카노" -> "아이스아메리카노")
         let compactQuery = rawTokens.count >= 2 ? rawTokens.joined() : ""
 
-        // 코퍼스 전체 OCR 기반 자동 희귀도(DF 비율) 계산 — N>=20부터만 적용해 소규모 보관함 전멸 버그(P0-4) 제거
+        // 코퍼스 전체 OCR 기반 자동 희귀도(DF 비율) 계산 — 캐싱된 ocrWordSet 재사용 (N>=20부터만 적용)
         var ocrDocsCount = 0
         var docFreq: [String: Int] = [:]
-        var ocrNormById: [String: String] = [:]
-        var ocrWordSetsById: [String: Set<String>] = [:]
         if !tokenPairs.isEmpty {
             for item in candidates {
-                guard let rawOcr = recordsById[item.id]?.ocrText, !rawOcr.isEmpty else { continue }
+                guard let record = recordsById[item.id], !record.normalizedOcrText.isEmpty else { continue }
                 ocrDocsCount += 1
-                let norm = normalizeForMatching(rawOcr)
-                ocrNormById[item.id] = norm
-                let wordSet = extractOcrWordSet(norm)
-                ocrWordSetsById[item.id] = wordSet
                 if !isDescriptiveSentence {
+                    let wordSet = record.ocrWordSet
                     for pair in tokenPairs where ocrMatchesToken(raw: pair.raw, stem: pair.stem, wordSet: wordSet) {
                         docFreq[pair.raw, default: 0] += 1
                     }
@@ -221,9 +216,9 @@ struct HybridPhotoSearchEngine {
                 hasVisual = true
             }
 
-            // 2) Vision OCR 정밀 텍스트 매칭
-            let ocrNorm = ocrNormById[item.id] ?? (record?.ocrText.isEmpty == false ? normalizeForMatching(record!.ocrText) : "")
-            let ocrWords = ocrWordSetsById[item.id] ?? []
+            // 2) Vision OCR 정밀 텍스트 매칭 (캐싱된 normalizedOcrText / ocrWordSet O(1) 재사용)
+            let ocrNorm = record?.normalizedOcrText ?? ""
+            let ocrWords = record?.ocrWordSet ?? []
             var ocrScore: Float = 0
             var ocrMatched = false
             if !ocrNorm.isEmpty {
@@ -306,31 +301,26 @@ struct HybridPhotoSearchEngine {
             }
         }
 
-        // P0-2 + P1-5 수정:
-        // 1) 하위 75% Trimmed 배경 통계(정답 꼬리 제외)로 강건한 배경 mean/std 추정 -> 다수 정답 쿼리(15~40%) 자폭 원천 차단!
+        // 제3자 사후 검증(P1-4) 반영:
+        // 1) 하위 분위수 기반 비편향 배경 통계(Q50 = μ, Q50 - Q16 ≈ σ):
+        //    - 정규 배경 분포에서 하향 편향 0% (단측 75% 절사의 1.92σ 붕괴 해결)
+        //    - 동시에 우측 꼬리(최대 35%+ 다수 정답 쿼리)에 완전 면역 -> Cantelli 자폭 차단!
         // 2) 보관함 크기 N에 비례한 z = min(3.2, 2.2 + 0.28 * log10(N))로 5,000장+ 극단값 오탐 방어
-        // 3) 1등 이상치 캡(min(maxVisualScore, 0.205) - margin)으로 단일 초근접샷이 2~20등 정답을 자르는 현상 방지
+        // 3) 1등 보호 클램프는 확실한 강매치(maxVisualScore >= absFloor + 0.035)일 때만 적용해 무정답 노이즈 0건 차단 유지
         let absFloor = calibration.absFloor
         var zFloor: Float = absFloor
         let n = adjustedVisualScores.count
         if n >= 12 {
             let sorted = adjustedVisualScores.sorted()
-            let bgCount = max(8, Int(Double(n) * 0.75))
-            let bgSlice = Array(sorted.prefix(bgCount))
-
-            var bgMean: Float = 0
-            vDSP_meanv(bgSlice, 1, &bgMean, vDSP_Length(bgCount))
-            var sumSqDiff: Float = 0
-            for v in bgSlice {
-                let d = v - bgMean
-                sumSqDiff += d * d
-            }
-            let bgStd = max(0.008, sqrt(sumSqDiff / Float(bgCount)))
+            let idx50 = min(n - 1, max(0, Int(Double(n - 1) * 0.50)))
+            let idx16 = min(n - 1, max(0, Int(Double(n - 1) * 0.16)))
+            let bgMean = sorted[idx50]
+            let bgStd = max(0.008, sorted[idx50] - sorted[idx16])
             let z = Float(min(3.2, 2.2 + 0.28 * log10(Double(n))))
             zFloor = bgMean + z * bgStd
 
-            // 1등이 확실히 absFloor를 넘을 때 zFloor가 1등 자체를 잘라 0건이 되지 않도록 상한 보호
-            if maxVisualScore >= absFloor {
+            // 확실한 강매치(absFloor + 0.035 이상)일 때만 1등 보호 클램프 적용
+            if maxVisualScore >= absFloor + 0.035 {
                 zFloor = min(zFloor, maxVisualScore - 0.006)
             }
         }

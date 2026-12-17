@@ -13,6 +13,24 @@ struct IndexedPhotoRecord: Sendable {
     let modelSignature: String
     let vector: [Float]
     let ocrText: String
+    /// 검색 시 매번 전체 라이브러리 NFKC/토큰화를 반복하지 않도록 생성 시 1회 캐싱
+    let normalizedOcrText: String
+    let ocrWordSet: Set<String>
+
+    nonisolated init(id: String, modelSignature: String, vector: [Float], ocrText: String) {
+        self.id = id
+        self.modelSignature = modelSignature
+        self.vector = vector
+        self.ocrText = ocrText
+        if ocrText.isEmpty {
+            self.normalizedOcrText = ""
+            self.ocrWordSet = []
+        } else {
+            let norm = HybridPhotoSearchEngine.normalizeForMatching(ocrText)
+            self.normalizedOcrText = norm
+            self.ocrWordSet = HybridPhotoSearchEngine.extractOcrWordSet(norm)
+        }
+    }
 }
 
 @MainActor

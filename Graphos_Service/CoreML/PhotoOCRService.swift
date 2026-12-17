@@ -16,30 +16,78 @@ import Vision
 
 private final class OCRContinuationGate: @unchecked Sendable {
     private let lock = NSLock()
-    private var resumed = false
+    private var continuation: CheckedContinuation<String, Never>?
+    private var timer: DispatchSourceTimer?
     private var activeRequest: VNRequest?
+    private var finished = false
 
     nonisolated init() {}
 
-    nonisolated func setActiveRequest(_ req: VNRequest?) {
-        lock.lock()
-        activeRequest = req
-        lock.unlock()
-    }
-
-    nonisolated func cancelActiveRequest() {
-        lock.lock()
-        let req = activeRequest
-        lock.unlock()
-        req?.cancel()
-    }
-
-    nonisolated func tryAcquire() -> Bool {
+    nonisolated var isFinished: Bool {
         lock.lock()
         defer { lock.unlock() }
-        guard !resumed else { return false }
-        resumed = true
-        return true
+        return finished
+    }
+
+    nonisolated func arm(continuation: CheckedContinuation<String, Never>, timer: DispatchSourceTimer) {
+        var shouldResumeImmediately = false
+        lock.lock()
+        if finished {
+            shouldResumeImmediately = true
+        } else {
+            self.continuation = continuation
+            self.timer = timer
+        }
+        lock.unlock()
+        if shouldResumeImmediately {
+            timer.cancel()
+            continuation.resume(returning: "")
+        }
+    }
+
+    nonisolated func setActiveRequest(_ req: VNRequest?) {
+        var shouldCancelNow = false
+        lock.lock()
+        activeRequest = req
+        if finished {
+            shouldCancelNow = true
+        }
+        lock.unlock()
+        if shouldCancelNow {
+            req?.cancel()
+        }
+    }
+
+    nonisolated func finish(returning value: String) {
+        lock.lock()
+        finished = true
+        let cont = continuation
+        continuation = nil
+        let t = timer
+        timer = nil
+        let req = activeRequest
+        activeRequest = nil
+        lock.unlock()
+        t?.cancel()
+        if value.isEmpty {
+            req?.cancel()
+        }
+        cont?.resume(returning: value)
+    }
+
+    nonisolated func cancel() {
+        lock.lock()
+        finished = true
+        let cont = continuation
+        continuation = nil
+        let t = timer
+        timer = nil
+        let req = activeRequest
+        activeRequest = nil
+        lock.unlock()
+        t?.cancel()
+        req?.cancel()
+        cont?.resume(returning: "")
     }
 }
 
@@ -67,26 +115,21 @@ struct PhotoOCRService {
                 let timer = DispatchSource.makeTimerSource(queue: DispatchQueue.global(qos: .utility))
                 timer.schedule(deadline: .now() + timeoutSeconds)
                 timer.setEventHandler {
-                    gate.cancelActiveRequest()
-                    if gate.tryAcquire() {
-                        continuation.resume(returning: "")
-                    }
-                    timer.cancel()
+                    gate.cancel()
                 }
+                gate.arm(continuation: continuation, timer: timer)
                 timer.resume()
 
                 Self.visionQueue.addOperation {
+                    guard !gate.isFinished else { return }
                     autoreleasepool {
-                        defer { timer.cancel() }
                         let result = Self.performTwoStageOCRSync(cgImage: cgImage, orientation: orientation, gate: gate)
-                        if gate.tryAcquire() {
-                            continuation.resume(returning: result)
-                        }
+                        gate.finish(returning: result)
                     }
                 }
             }
         } onCancel: {
-            gate.cancelActiveRequest()
+            gate.cancel()
         }
         #endif
     }
@@ -96,6 +139,7 @@ struct PhotoOCRService {
         orientation: CGImagePropertyOrientation,
         gate: OCRContinuationGate
     ) -> String {
+        guard !gate.isFinished else { return "" }
         let handler = VNImageRequestHandler(cgImage: cgImage, orientation: orientation, options: [:])
 
         // 1단계: 언어 무관 기하학적 텍스트 박스 탐지 (~10~15ms, 순수 한글/손글씨/간판 모두 탐지)
@@ -105,7 +149,7 @@ struct PhotoOCRService {
 
         do {
             try handler.perform([detectReq])
-            guard let boxes = detectReq.results, !boxes.isEmpty else {
+            guard !gate.isFinished, let boxes = detectReq.results, !boxes.isEmpty else {
                 gate.setActiveRequest(nil)
                 return ""
             }
@@ -120,6 +164,7 @@ struct PhotoOCRService {
 
             try handler.perform([accReq])
             gate.setActiveRequest(nil)
+            guard !gate.isFinished else { return "" }
 
             let lines = (accReq.results ?? [])
                 .compactMap { observation -> String? in

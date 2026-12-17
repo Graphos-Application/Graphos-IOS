@@ -49,16 +49,18 @@ final class PhotoEmbedding {
 
     nonisolated static func decodeVector(_ data: Data) -> [Float] {
         guard !data.isEmpty else { return [] }
-        // 신규 Float16 포맷 디코딩
+        // 신규 Float16 포맷 디코딩 (Data 슬라이스 안전을 위해 startIndex 기준 접근)
+        let base = data.startIndex
         if data.count >= 6,
-           data[0] == fp16Magic[0], data[1] == fp16Magic[1],
-           data[2] == fp16Magic[2], data[3] == fp16Magic[3] {
+           data[base] == fp16Magic[0], data[base + 1] == fp16Magic[1],
+           data[base + 2] == fp16Magic[2], data[base + 3] == fp16Magic[3] {
             let payloadBytes = data.count - 4
             let count = payloadBytes / MemoryLayout<Float16>.stride
             guard count > 0 else { return [] }
             var f16 = [Float16](repeating: 0, count: count)
+            let payloadStart = base + 4
             _ = f16.withUnsafeMutableBytes { dest in
-                data.copyBytes(to: dest, from: 4..<(4 + count * MemoryLayout<Float16>.stride))
+                data.copyBytes(to: dest, from: payloadStart..<(payloadStart + count * MemoryLayout<Float16>.stride))
             }
             var result = [Float](repeating: 0, count: count)
             for i in 0..<count {

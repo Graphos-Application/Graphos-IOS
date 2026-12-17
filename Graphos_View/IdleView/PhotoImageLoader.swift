@@ -203,7 +203,23 @@ enum PhotoImageLoader {
             return nil
         }
 
-        var data = Data()
+        final class DataBuffer: @unchecked Sendable {
+            private let lock = NSLock()
+            private var storage = Data()
+            nonisolated init() {}
+            nonisolated func append(_ chunk: Data) {
+                lock.lock()
+                storage.append(chunk)
+                lock.unlock()
+            }
+            nonisolated func snapshot() -> Data {
+                lock.lock()
+                defer { lock.unlock() }
+                return storage
+            }
+        }
+
+        let buffer = DataBuffer()
         let options = PHAssetResourceRequestOptions()
         options.isNetworkAccessAllowed = false
 
@@ -215,13 +231,13 @@ enum PhotoImageLoader {
                 let requestID = PHAssetResourceManager.default().requestData(
                     for: resource,
                     options: options,
-                    dataReceivedHandler: { chunk in data.append(chunk) },
+                    dataReceivedHandler: { chunk in buffer.append(chunk) },
                     completionHandler: { error in
                         if error != nil {
                             gate.resume(returning: nil)
                             return
                         }
-                        gate.resume(returning: UIImage(data: data))
+                        gate.resume(returning: UIImage(data: buffer.snapshot()))
                     }
                 )
                 gate.setResourceRequestID(requestID)

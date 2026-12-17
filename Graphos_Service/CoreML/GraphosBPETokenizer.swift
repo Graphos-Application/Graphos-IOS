@@ -76,12 +76,17 @@ final class GraphosBPETokenizer: @unchecked Sendable {
             return empty
         }
 
-        let normalized = trimmed.replacingOccurrences(of: " ", with: "\u{2581}")
+        // 탭/개행/NBSP(\u{00A0}) 등 모든 유니코드 공백을 단일 공백으로 통합한 뒤 SentencePiece ▁로 변환
+        let compactWhitespace = trimmed
+            .components(separatedBy: .whitespacesAndNewlines)
+            .filter { !$0.isEmpty }
+            .joined(separator: " ")
+        let normalized = compactWhitespace.replacingOccurrences(of: " ", with: "\u{2581}")
         var symbols: [String] = []
-        symbols.reserveCapacity(normalized.count * 2)
+        symbols.reserveCapacity(normalized.unicodeScalars.count * 2)
 
-        for scalarChar in normalized {
-            let piece = String(scalarChar)
+        for scalar in normalized.unicodeScalars {
+            let piece = String(scalar)
             if vocab[piece] != nil {
                 symbols.append(piece)
             } else if byteFallback {

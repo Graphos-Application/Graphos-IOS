@@ -59,7 +59,7 @@ class CoreMLFriendlyMHA(nn.Module):
         q = self.q_proj(query).view(bsz, q_len, self.num_heads, self.head_dim).transpose(1, 2)
         k = self.k_proj(key).view(bsz, k_len, self.num_heads, self.head_dim).transpose(1, 2)
         v = self.v_proj(value).view(bsz, k_len, self.num_heads, self.head_dim).transpose(1, 2)
-        attn = torch.softmax(torch.matmul(q, k.transpose(-2, -1)) * self.scale, dim=-1)
+        attn = torch.softmax(torch.matmul(q * self.scale, k.transpose(-2, -1)), dim=-1)
         out = torch.matmul(attn, v).transpose(1, 2).contiguous().view(bsz, q_len, self.embed_dim)
         out = self.out_proj(out)
         return out, None
@@ -151,18 +151,51 @@ def rescale_vision_residual_stream(vision_model: nn.Module, start_layer: int = 9
     return len(layers) - start_layer
 
 
+def detect_outlier_start_layer(vision_model: nn.Module, probe_img: torch.Tensor, threshold: float = 100.0) -> int | None:
+    inner = getattr(vision_model, "vision_model", vision_model)
+    layers = getattr(getattr(inner, "encoder", None), "layers", None)
+    if layers is None or len(layers) < 20:
+        return None
+    peaks: list[tuple[int, float]] = []
+    handles = []
+    for idx, layer in enumerate(layers):
+        def _mk(i):
+            def _h(_m, _inp, out):
+                t = out[0] if isinstance(out, tuple) else out
+                if torch.is_tensor(t):
+                    peaks.append((i, float(t.abs().max().item())))
+            return _h
+        handles.append(layer.register_forward_hook(_mk(idx)))
+    with torch.no_grad():
+        _ = vision_model(pixel_values=probe_img)
+    for h in handles:
+        h.remove()
+    for idx, pk in sorted(peaks):
+        if pk >= threshold and idx >= 1:
+            return idx
+    return None
+
+
 class ImageEncoderWrapper(nn.Module):
-    def __init__(self, vision_model, use_safe_fp16_ln: bool = False):
+    def __init__(self, vision_model, enable_residual_rescale: bool = False, probe_img: torch.Tensor | None = None):
         super().__init__()
         self.vision_model = vision_model
         inner = getattr(vision_model, "vision_model", vision_model)
         if hasattr(inner, "head") and hasattr(inner.head, "attention"):
             if isinstance(inner.head.attention, nn.MultiheadAttention):
                 inner.head.attention = CoreMLFriendlyMHA(inner.head.attention)
-        if use_safe_fp16_ln:
-            n_res = rescale_vision_residual_stream(self.vision_model, start_layer=9, scale=16.0)
-            n_gelu = patch_safe_fp16_gelu(self.vision_model)
-            print(f"   Applied Residual Equivariant Rescaling (1/16 on {n_res} layers) + {n_gelu} SafeFP16GELUTanh for ANE FP16!")
+        # SafeFP16GELUTanh is bit-exact and zero-overhead -> apply unconditionally to ALL backbones (Base/Large/SO400M)
+        n_gelu = patch_safe_fp16_gelu(self.vision_model)
+        n_res = 0
+        start_layer = None
+        if enable_residual_rescale and probe_img is not None:
+            start_layer = detect_outlier_start_layer(self.vision_model, probe_img, threshold=100.0)
+            if start_layer is not None:
+                n_res = rescale_vision_residual_stream(self.vision_model, start_layer=start_layer, scale=16.0)
+        print(
+            f"   Vision ANE FP16 prep: {n_gelu} SafeFP16GELUTanh"
+            + (f" + Residual Rescale(1/16 from L{start_layer}, {n_res} layers)" if n_res > 0 else " (no >100 residual outlier)")
+        )
 
     def forward(self, pixel_values: torch.Tensor) -> torch.Tensor:
         out = self.vision_model(pixel_values=pixel_values)
@@ -174,10 +207,11 @@ class TextEncoderWrapper(nn.Module):
     def __init__(self, text_model, use_safe_fp16_ln: bool = False):
         super().__init__()
         self.text_model = text_model
+        n_gelu = patch_safe_fp16_gelu(self.text_model)
+        n_ln = 0
         if use_safe_fp16_ln:
             n_ln = patch_safe_fp16_layernorm(self.text_model, scale=8.0)
-            n_gelu = patch_safe_fp16_gelu(self.text_model)
-            print(f"   Patched {n_ln} Text LayerNorms (scale=8.0) + {n_gelu} GELUs (SafeFP16GELUTanh) for ANE FP16!")
+        print(f"   Text ANE FP16 prep: {n_gelu} SafeFP16GELUTanh + {n_ln} SafeFP16LayerNorm(scale=8.0)")
 
     def forward(self, input_ids: torch.Tensor) -> torch.Tensor:
         out = self.text_model(input_ids=input_ids)
@@ -209,7 +243,20 @@ def build_swift_tokenizer_json(
         data["embedding_dim"] = embedding_dim
         data["max_length"] = max_length
         out_path.write_text(json.dumps(data, ensure_ascii=False), encoding="utf-8")
-        print(f"[3/3] Copied verified Swift tokenizer -> {out_path} ({out_path.stat().st_size / (1024*1024):.2f} MB)")
+        meta_path = out_path.parent / "graphos_metadata.json"
+        meta_path.write_text(
+            json.dumps(
+                {
+                    "model_version": model_version,
+                    "image_size": image_size,
+                    "embedding_dim": embedding_dim,
+                    "max_length": max_length,
+                },
+                ensure_ascii=False,
+            ),
+            encoding="utf-8",
+        )
+        print(f"[3/3] Copied verified Swift tokenizer -> {out_path} ({out_path.stat().st_size / (1024*1024):.2f} MB) + metadata JSON")
         return
 
     tok_json_path = model_dir / "tokenizer.json"
@@ -252,7 +299,20 @@ def build_swift_tokenizer_json(
         "merges": pruned_merges,
     }
     out_path.write_text(json.dumps(payload, ensure_ascii=False), encoding="utf-8")
-    print(f"[3/3] Built Swift tokenizer -> {out_path} ({out_path.stat().st_size / (1024*1024):.2f} MB)")
+    meta_path = out_path.parent / "graphos_metadata.json"
+    meta_path.write_text(
+        json.dumps(
+            {
+                "model_version": model_version,
+                "image_size": image_size,
+                "embedding_dim": embedding_dim,
+                "max_length": max_length,
+            },
+            ensure_ascii=False,
+        ),
+        encoding="utf-8",
+    )
+    print(f"[3/3] Built Swift tokenizer -> {out_path} ({out_path.stat().st_size / (1024*1024):.2f} MB) + metadata JSON")
 
 
 def quantize_mlmodel(ml_model, mode: str):
@@ -309,8 +369,9 @@ def main():
     if args.part in ("all", "vision"):
         print(f"\n[1/3] Loading & tracing GraphosImageEncoder ({img_sz}x{img_sz}, dim={emb_dim}) ...")
         vision_model = load_submodel_cpu(SiglipVisionModel, model_dir)
-        img_wrapper = ImageEncoderWrapper(vision_model, use_safe_fp16_ln=(img_sz >= 384)).eval()
         dummy_img = make_realistic_probe_image(img_sz)
+        # Gate residual rescaling strictly on deep models (emb_dim >= 1024) + dynamic outlier detection so Base-384 (12L, 768d) is untouched!
+        img_wrapper = ImageEncoderWrapper(vision_model, enable_residual_rescale=(emb_dim >= 1024), probe_img=dummy_img).eval()
         with torch.no_grad():
             pt_img_out = img_wrapper(dummy_img).numpy()
             traced_img = torch.jit.trace(img_wrapper, dummy_img)
@@ -355,7 +416,10 @@ def main():
         print(f"\n[2/3] Loading & tracing GraphosTextEncoder (seq_len={max_len}, dim={emb_dim}) ...")
         text_model = load_submodel_cpu(SiglipTextModel, model_dir)
         txt_wrapper = TextEncoderWrapper(text_model, use_safe_fp16_ln=(emb_dim >= 1024)).eval()
-        dummy_ids = torch.ones((1, max_len), dtype=torch.int32)
+        # Use realistic non-EOS token IDs (within pruned vocab) instead of all-1 <eos> so FP16 verification is authentic
+        vocab_sz = int(getattr(cfg.text_config, "vocab_size", 32000))
+        probe_toks = [min(123, vocab_sz - 1), min(456, vocab_sz - 1), min(789, vocab_sz - 1), min(2048, vocab_sz - 1), 1]
+        dummy_ids = torch.tensor([probe_toks + [0] * (max_len - len(probe_toks))], dtype=torch.int32)
         with torch.no_grad():
             pt_txt_out = txt_wrapper(dummy_ids).numpy()
             traced_txt = torch.jit.trace(txt_wrapper, dummy_ids)

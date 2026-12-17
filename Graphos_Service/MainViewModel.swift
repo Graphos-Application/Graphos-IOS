@@ -17,6 +17,7 @@ struct PhotoDetailContext: Identifiable {
     var id: String { photos.indices.contains(initialIndex) ? photos[initialIndex].id : UUID().uuidString }
 }
 
+@MainActor
 class MainViewModel: ObservableObject {
     private let permissionManager = PermissionManager()
     private let appStorageManager = AppStorageManager()
@@ -28,7 +29,8 @@ class MainViewModel: ObservableObject {
     private let searchLogManager = SearchLogManager()
 
     @Published var displayPhotos: [DisplayPhoto] = []
-    @Published var indexedRecords: [String: IndexedPhotoRecord] = [:]
+    /// 제3자 감사(P0-1): @Published 제거 -> 인덱싱 중 장당 전체 SwiftUI 뷰 트리 재평가(리드로우 폭풍) 완전 제거
+    private(set) var indexedRecords: [String: IndexedPhotoRecord] = [:]
     @Published var searchingPhotos: [DisplayPhoto]? = nil
     @Published var lastSearchHitsById: [String: HybridPhotoSearchEngine.SearchHit] = [:]
     @Published var editingPhoto: DisplayPhoto? = nil
@@ -40,7 +42,7 @@ class MainViewModel: ObservableObject {
     @Published var appStatus: AppStatus = .loading
     @Published var isSearching: Bool = false
 
-    // 백그라운드 AI 인덱싱 실시간 상태 (LoadingView / IdleView / SearchingView 공통 구독)
+    // 백그라운드 AI 인덱싱 실시간 상태 (스로틀링 적용: 최대 ~4Hz 갱신)
     @Published var isBackgroundIndexing: Bool = false
     @Published var indexedPhotoCount: Int = 0
     @Published var totalPhotoCount: Int = 0
@@ -48,6 +50,28 @@ class MainViewModel: ObservableObject {
 
     private var indexingTask: Task<Void, Never>? = nil
     private var pauseIndexingUntil: Date = .distantPast
+    private var photoIndexById: [String: Int] = [:]
+    private var cachedTopLibraryTags: [(tag: String, count: Int)] = []
+
+    private func rebuildPhotoCaches() {
+        var idxMap = Dictionary<String, Int>(minimumCapacity: displayPhotos.count)
+        var counts: [String: Int] = [:]
+        for (idx, photo) in displayPhotos.enumerated() {
+            idxMap[photo.id] = idx
+            for raw in photo.label.labels {
+                let tag = raw.trimmingCharacters(in: .whitespacesAndNewlines)
+                guard !tag.isEmpty else { continue }
+                counts[tag, default: 0] += 1
+            }
+        }
+        photoIndexById = idxMap
+        cachedTopLibraryTags = counts
+            .sorted { lhs, rhs in
+                if lhs.value != rhs.value { return lhs.value > rhs.value }
+                return lhs.key < rhs.key
+            }
+            .map { (tag: $0.key, count: $0.value) }
+    }
 
     var indexingProgress: Double {
         guard totalPhotoCount > 0 else { return 1.0 }
@@ -85,25 +109,12 @@ class MainViewModel: ObservableObject {
     }
 
     func liveLabels(for photoId: String) -> [String]? {
-        displayPhotos.first(where: { $0.id == photoId })?.label.labels
+        guard let idx = photoIndexById[photoId], displayPhotos.indices.contains(idx) else { return nil }
+        return displayPhotos[idx].label.labels
     }
 
     func topLibraryTags(limit: Int = 10) -> [(tag: String, count: Int)] {
-        var counts: [String: Int] = [:]
-        for photo in displayPhotos {
-            for raw in photo.label.labels {
-                let tag = raw.trimmingCharacters(in: .whitespacesAndNewlines)
-                guard !tag.isEmpty else { continue }
-                counts[tag, default: 0] += 1
-            }
-        }
-        return counts
-            .sorted { lhs, rhs in
-                if lhs.value != rhs.value { return lhs.value > rhs.value }
-                return lhs.key < rhs.key
-            }
-            .prefix(limit)
-            .map { (tag: $0.key, count: $0.value) }
+        Array(cachedTopLibraryTags.prefix(limit))
     }
 
     func loadRecentSearchPrompts(limit: Int = 8) async -> [String] {
@@ -122,6 +133,7 @@ class MainViewModel: ObservableObject {
     // 사진 앱에서 이미 삭제된 사진은 목록과 저장된 라벨/임베딩에서 함께 제거
     func removePhoto(id: String) async {
         displayPhotos.removeAll { $0.id == id }
+        rebuildPhotoCaches()
         searchingPhotos?.removeAll { $0.id == id }
         indexedRecords.removeValue(forKey: id)
         if let context = photoDetailContext {
@@ -155,6 +167,7 @@ class MainViewModel: ObservableObject {
         let fetchedPhotos = await localStorageManger.loadAllPhotos()
         guard !fetchedPhotos.isEmpty else {
             self.displayPhotos = []
+            self.rebuildPhotoCaches()
             self.indexedRecords = [:]
             self.totalPhotoCount = 0
             self.indexedPhotoCount = 0
@@ -182,7 +195,9 @@ class MainViewModel: ObservableObject {
         }
 
         self.displayPhotos = builtDisplayPhotos
+        self.rebuildPhotoCaches()
         self.indexedRecords = recordsById
+        _ = BackgroundIndexingCoordinator.shared.consumeBackgroundDirtyFlag()
 
         return startBackgroundIndexingIfNeeded(existingLabelsById: existingLabelsById)
     }
@@ -276,26 +291,46 @@ class MainViewModel: ObservableObject {
                 return batch
             }
 
-            func startPrefetch(_ batch: [PrefetchItem]) -> Task<[(PrefetchItem, CGImage?)], Never> {
+            func startPrefetch(_ batch: [PrefetchItem]) -> Task<[(PrefetchItem, LoadedPhotoFrame?)], Never> {
                 Task.detached(priority: .utility) {
-                    var loaded: [(PrefetchItem, CGImage?)] = []
-                    loaded.reserveCapacity(batch.count)
-                    for item in batch {
-                        if Task.isCancelled { break }
-                        let cg = try? await item.photo.loadCgImage(maxDimension: 896)
-                        loaded.append((item, cg))
+                    await withTaskGroup(of: (Int, LoadedPhotoFrame?).self) { group in
+                        for (idx, item) in batch.enumerated() {
+                            group.addTask {
+                                guard !Task.isCancelled else { return (idx, nil) }
+                                let frame = try? await item.photo.loadPhotoFrame(maxDimension: 896)
+                                return (idx, frame)
+                            }
+                        }
+                        var ordered = Array<LoadedPhotoFrame?>(repeating: nil, count: batch.count)
+                        for await (idx, frame) in group {
+                            ordered[idx] = frame
+                        }
+                        return zip(batch, ordered).map { ($0, $1) }
                     }
-                    return loaded
                 }
             }
 
             let firstBatch = popBatch()
-            var prefetchedTask: Task<[(PrefetchItem, CGImage?)], Never>? = firstBatch.isEmpty ? nil : startPrefetch(firstBatch)
+            var prefetchedTask: Task<[(PrefetchItem, LoadedPhotoFrame?)], Never>? = firstBatch.isEmpty ? nil : startPrefetch(firstBatch)
+
+            var localRemaining = self.remainingToIndexCount
+            var localIndexed = self.indexedPhotoCount
+            var lastProgressPublish = CFAbsoluteTimeGetCurrent()
+
+            func publishProgressIfNeeded(force: Bool = false) {
+                let now = CFAbsoluteTimeGetCurrent()
+                if force || localRemaining == 0 || (now - lastProgressPublish) >= 0.25 {
+                    self.remainingToIndexCount = localRemaining
+                    self.indexedPhotoCount = localIndexed
+                    lastProgressPublish = now
+                }
+            }
 
             while let activePrefetch = prefetchedTask, !Task.isCancelled {
                 // 사용자가 검색 중이거나 직전 검색 직후에는 대형 모델 메모리 충돌 방지를 위해 잠시 양보
                 if self.isSearching || Date() < self.pauseIndexingUntil {
                     await flushDbWrites()
+                    publishProgressIfNeeded(force: true)
                     while (self.isSearching || Date() < self.pauseIndexingUntil), !Task.isCancelled {
                         try? await Task.sleep(nanoseconds: 200_000_000)
                     }
@@ -311,12 +346,13 @@ class MainViewModel: ObservableObject {
                 let nextBatch = popBatch()
                 prefetchedTask = nextBatch.isEmpty ? nil : startPrefetch(nextBatch)
 
+                var legacyUpdated = false
                 await withTaskGroup(of: (id: String, payload: PhotoIndexPayload, needsLegacy: Bool)?.self) { group in
-                    for (item, cgImage) in loadedBatch {
+                    for (item, frame) in loadedBatch {
                         group.addTask {
-                            guard !Task.isCancelled, let cgImage else { return nil }
-                            let payload = await labelService.indexLoadedPhoto(
-                                cgImage: cgImage,
+                            guard !Task.isCancelled, let frame else { return nil }
+                            let payload = await labelService.indexLoadedFrame(
+                                frame: frame,
                                 useCoreML: coreMLActive,
                                 needsLegacyLabels: item.needsLegacy
                             )
@@ -327,9 +363,11 @@ class MainViewModel: ObservableObject {
                     for await result in group {
                         if let result {
                             if result.needsLegacy,
-                               let index = self.displayPhotos.firstIndex(where: { $0.id == result.id }) {
+                               let index = self.photoIndexById[result.id],
+                               self.displayPhotos.indices.contains(index) {
                                 self.displayPhotos[index].label.labels = result.payload.legacyLabels
                                 await labelStorage.saveLabel(label: self.displayPhotos[index].label)
+                                legacyUpdated = true
                             }
 
                             let record = IndexedPhotoRecord(
@@ -342,17 +380,25 @@ class MainViewModel: ObservableObject {
                             pendingDbWrites.append(record)
                         }
 
-                        self.remainingToIndexCount = max(0, self.remainingToIndexCount - 1)
-                        self.indexedPhotoCount = min(self.totalPhotoCount, self.indexedPhotoCount + 1)
+                        localRemaining = max(0, localRemaining - 1)
+                        localIndexed = min(self.totalPhotoCount, localIndexed + 1)
                     }
                 }
 
+                if legacyUpdated {
+                    self.rebuildPhotoCaches()
+                }
+
+                publishProgressIfNeeded()
+
                 if pendingDbWrites.count >= dbFlushBatchSize {
                     await flushDbWrites()
+                    publishProgressIfNeeded(force: true)
                 }
             }
 
             await flushDbWrites()
+            publishProgressIfNeeded(force: true)
         }
 
         return true
@@ -379,11 +425,13 @@ class MainViewModel: ObservableObject {
             BackgroundIndexingCoordinator.shared.endForegroundContinuationTask()
             guard !displayPhotos.isEmpty else { return }
 
-            // 백그라운드(BGProcessingTask)에서 추가로 인덱싱된 레코드를 메모리에 동기화
-            let latestRecords = Dictionary(
-                uniqueKeysWithValues: await photoIndexStorageManager.loadAllRecords().map { ($0.id, $0) }
-            )
-            self.indexedRecords = latestRecords
+            // 제3자 감사(P1-2): BGProcessingTask가 실제로 새 레코드를 기록한 경우에만 전체 DB 재로딩
+            if BackgroundIndexingCoordinator.shared.consumeBackgroundDirtyFlag() {
+                let latestRecords = Dictionary(
+                    uniqueKeysWithValues: await photoIndexStorageManager.loadAllRecords().map { ($0.id, $0) }
+                )
+                self.indexedRecords = latestRecords
+            }
 
             if indexingTask == nil {
                 startBackgroundIndexingIfNeeded()
@@ -511,10 +559,11 @@ class MainViewModel: ObservableObject {
     func savePhotoLabels(id: String, labels: [String]) async {
         await appStorageManager.updateLabels(id: id, labels: labels)
 
-        if let index = displayPhotos.firstIndex(where: { $0.id == id }) {
+        if let index = photoIndexById[id], displayPhotos.indices.contains(index) {
             var updatedPhoto = displayPhotos[index]
             updatedPhoto.label.labels = labels
             displayPhotos[index] = updatedPhoto
+            rebuildPhotoCaches()
         }
 
         if var currentSearch = searchingPhotos,

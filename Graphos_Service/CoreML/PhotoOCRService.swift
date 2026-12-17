@@ -3,79 +3,135 @@
 //  Graphos
 //
 //  100% 오프라인 2단계 스마트 Vision OCR (한국어 + 영어)
-//  1단계: .fast 모드로 초고속(~30ms) 텍스트 유무 판별 -> 글자 없는 풍경/인물 사진은 즉시 통과해 인덱싱 속도 대폭 개선
-//  2단계: 텍스트가 감지된 사진(영수증/기프티콘/문서/간판)만 .accurate 모드로 정밀 추출 (신뢰도 >= 0.50 필터)
+//  1단계: 언어 무관 VNDetectTextRectanglesRequest(~10~15ms)로 한글/영문/손글씨 텍스트 영역 존재 여부 고속 판별
+//         (기존 VNRecognizeTextRequest(.fast)는 ko-KR 미지원으로 순수 한글 문서·간판이 탈락하던 P0 버그 해결)
+//  2단계: 텍스트 영역이 감지된 사진만 .accurate(["ko-KR", "en-US"], minimumTextHeight=0.015) 정밀 추출
+//  + 전용 OperationQueue(maxConcurrentOperationCount=2) + 진짜 조기 반환 타임아웃/취소 가드 + EXIF zero-copy orientation
 //
 
 import Foundation
 import CoreGraphics
+import ImageIO
 import Vision
 
+private final class OCRContinuationGate: @unchecked Sendable {
+    private let lock = NSLock()
+    private var resumed = false
+    private var activeRequest: VNRequest?
+
+    func setActiveRequest(_ req: VNRequest?) {
+        lock.lock()
+        activeRequest = req
+        lock.unlock()
+    }
+
+    func cancelActiveRequest() {
+        lock.lock()
+        let req = activeRequest
+        lock.unlock()
+        req?.cancel()
+    }
+
+    func tryAcquire() -> Bool {
+        lock.lock()
+        defer { lock.unlock() }
+        guard !resumed else { return false }
+        resumed = true
+        return true
+    }
+}
+
 struct PhotoOCRService {
-    nonisolated func recognizeText(in cgImage: CGImage) async -> String {
+    // 스레드 폭주 및 발열 방지를 위해 Vision 동시 실행을 최대 2개로 제한
+    private static let visionQueue: OperationQueue = {
+        let q = OperationQueue()
+        q.name = "kongju.graphos.vision.ocr"
+        q.qualityOfService = .userInitiated
+        q.maxConcurrentOperationCount = 2
+        return q
+    }()
+
+    nonisolated func recognizeText(
+        in cgImage: CGImage,
+        orientation: CGImagePropertyOrientation = .up,
+        timeoutSeconds: Double = 3.5
+    ) async -> String {
         #if targetEnvironment(simulator)
         return ""
         #else
-        await withTaskGroup(of: String.self) { group in
-            group.addTask {
-                await Self.performTwoStageOCR(cgImage: cgImage)
+        let gate = OCRContinuationGate()
+        return await withTaskCancellationHandler {
+            await withCheckedContinuation { continuation in
+                let timer = DispatchSource.makeTimerSource(queue: DispatchQueue.global(qos: .utility))
+                timer.schedule(deadline: .now() + timeoutSeconds)
+                timer.setEventHandler {
+                    gate.cancelActiveRequest()
+                    if gate.tryAcquire() {
+                        continuation.resume(returning: "")
+                    }
+                    timer.cancel()
+                }
+                timer.resume()
+
+                Self.visionQueue.addOperation {
+                    autoreleasepool {
+                        defer { timer.cancel() }
+                        let result = Self.performTwoStageOCRSync(cgImage: cgImage, orientation: orientation, gate: gate)
+                        if gate.tryAcquire() {
+                            continuation.resume(returning: result)
+                        }
+                    }
+                }
             }
-            group.addTask {
-                try? await Task.sleep(nanoseconds: 3_500_000_000)
-                return ""
-            }
-            defer { group.cancelAll() }
-            return await group.next() ?? ""
+        } onCancel: {
+            gate.cancelActiveRequest()
         }
         #endif
     }
 
-    private nonisolated static func performTwoStageOCR(cgImage: CGImage) async -> String {
-        await withCheckedContinuation { continuation in
-            DispatchQueue.global(qos: .userInitiated).async {
-                autoreleasepool {
-                    let handler = VNImageRequestHandler(cgImage: cgImage, options: [:])
+    private nonisolated static func performTwoStageOCRSync(
+        cgImage: CGImage,
+        orientation: CGImagePropertyOrientation,
+        gate: OCRContinuationGate
+    ) -> String {
+        let handler = VNImageRequestHandler(cgImage: cgImage, orientation: orientation, options: [:])
 
-                    // 1단계: 초고속 텍스트 존재 여부 스캔 (.fast)
-                    let fastReq = VNRecognizeTextRequest()
-                    fastReq.recognitionLevel = .fast
-                    fastReq.recognitionLanguages = ["ko-KR", "en-US"]
-                    fastReq.usesLanguageCorrection = false
+        // 1단계: 언어 무관 기하학적 텍스트 박스 탐지 (~10~15ms, 순수 한글/손글씨/간판 모두 탐지)
+        let detectReq = VNDetectTextRectanglesRequest()
+        detectReq.reportCharacterBoxes = false
+        gate.setActiveRequest(detectReq)
 
-                    do {
-                        try handler.perform([fastReq])
-                        let fastLines = (fastReq.results ?? [])
-                            .compactMap { $0.topCandidates(1).first }
-                            .filter { $0.confidence >= 0.35 && $0.string.trimmingCharacters(in: .whitespacesAndNewlines).count >= 2 }
-
-                        // 글자가 전혀 없는 일반 사진은 .accurate를 건너뛰어 인덱싱 속도 1.5~2배 향상
-                        guard !fastLines.isEmpty else {
-                            continuation.resume(returning: "")
-                            return
-                        }
-
-                        // 2단계: 텍스트가 있는 사진만 고정밀(.accurate) 한국어/영어 추출
-                        let accReq = VNRecognizeTextRequest()
-                        accReq.recognitionLevel = .accurate
-                        accReq.recognitionLanguages = ["ko-KR", "en-US"]
-                        accReq.usesLanguageCorrection = true
-
-                        try handler.perform([accReq])
-                        let lines = (accReq.results ?? [])
-                            .compactMap { observation -> String? in
-                                guard let best = observation.topCandidates(1).first,
-                                      best.confidence >= 0.50 else {
-                                    return nil
-                                }
-                                let cleaned = best.string.trimmingCharacters(in: .whitespacesAndNewlines)
-                                return cleaned.count >= 2 ? cleaned : nil
-                            }
-                        continuation.resume(returning: lines.joined(separator: " "))
-                    } catch {
-                        continuation.resume(returning: "")
-                    }
-                }
+        do {
+            try handler.perform([detectReq])
+            guard let boxes = detectReq.results, !boxes.isEmpty else {
+                gate.setActiveRequest(nil)
+                return ""
             }
+
+            // 2단계: 텍스트 영역이 있는 사진만 고정밀(.accurate) 한국어/영어 OCR 실행
+            let accReq = VNRecognizeTextRequest()
+            accReq.recognitionLevel = .accurate
+            accReq.recognitionLanguages = ["ko-KR", "en-US"]
+            accReq.usesLanguageCorrection = true
+            accReq.minimumTextHeight = 0.015
+            gate.setActiveRequest(accReq)
+
+            try handler.perform([accReq])
+            gate.setActiveRequest(nil)
+
+            let lines = (accReq.results ?? [])
+                .compactMap { observation -> String? in
+                    guard let best = observation.topCandidates(1).first,
+                          best.confidence >= 0.50 else {
+                        return nil
+                    }
+                    let cleaned = best.string.trimmingCharacters(in: .whitespacesAndNewlines)
+                    return cleaned.count >= 2 ? cleaned : nil
+                }
+            return lines.joined(separator: " ")
+        } catch {
+            gate.setActiveRequest(nil)
+            return ""
         }
     }
 }

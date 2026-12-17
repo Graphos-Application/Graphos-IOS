@@ -3,30 +3,128 @@
 //  Graphos
 //
 //  Created by Potatostore on 7/8/26.
+//  제3자 감사 반영 최적화:
+//  - P0-3 해결: PHImageRequestID 취소 + withTaskCancellationHandler + DispatchSourceTimer 진짜 조기 타임아웃
+//  - P1-1 해결: UIGraphicsImageRenderer(20~97MB RAM 스파이크) 제거 -> (CGImage, CGImagePropertyOrientation) Zero-Copy 전달
 //
 
 import Foundation
 import Photos
 import Vision
 import UIKit
+import ImageIO
 
-private final class ContinuationGate: @unchecked Sendable {
+private final class ContinuationGate<T>: @unchecked Sendable {
     private let lock = NSLock()
-    private var resumed = false
+    private var continuation: CheckedContinuation<T, Error>?
+    private var requestID: PHImageRequestID?
+    private var activeVNRequest: VNRequest?
+    private var timer: DispatchSourceTimer?
+    private var cancelledBeforeArm = false
 
-    func tryAcquire() -> Bool {
+    func arm(continuation: CheckedContinuation<T, Error>, timer: DispatchSourceTimer) {
+        var shouldResumeCancelled = false
         lock.lock()
-        defer { lock.unlock() }
-        guard !resumed else { return false }
-        resumed = true
-        return true
+        if cancelledBeforeArm {
+            shouldResumeCancelled = true
+        } else {
+            self.continuation = continuation
+            self.timer = timer
+        }
+        lock.unlock()
+        if shouldResumeCancelled {
+            timer.cancel()
+            continuation.resume(throwing: CancellationError())
+        }
+    }
+
+    func setRequestID(_ id: PHImageRequestID) {
+        var shouldCancelNow = false
+        lock.lock()
+        requestID = id
+        if cancelledBeforeArm || continuation == nil {
+            shouldCancelNow = true
+        }
+        lock.unlock()
+        if shouldCancelNow {
+            PHImageManager.default().cancelImageRequest(id)
+        }
+    }
+
+    func setVNRequest(_ req: VNRequest?) {
+        var shouldCancelNow = false
+        lock.lock()
+        activeVNRequest = req
+        if cancelledBeforeArm || continuation == nil {
+            shouldCancelNow = true
+        }
+        lock.unlock()
+        if shouldCancelNow {
+            req?.cancel()
+        }
+    }
+
+    func resume(returning value: T) {
+        lock.lock()
+        let cont = continuation
+        continuation = nil
+        let t = timer
+        timer = nil
+        activeVNRequest = nil
+        lock.unlock()
+        t?.cancel()
+        cont?.resume(returning: value)
+    }
+
+    func resume(throwing error: Error) {
+        lock.lock()
+        let cont = continuation
+        continuation = nil
+        let t = timer
+        timer = nil
+        let phId = requestID
+        requestID = nil
+        let vnReq = activeVNRequest
+        activeVNRequest = nil
+        lock.unlock()
+        t?.cancel()
+        if let phId {
+            PHImageManager.default().cancelImageRequest(phId)
+        }
+        vnReq?.cancel()
+        cont?.resume(throwing: error)
+    }
+
+    func cancel() {
+        lock.lock()
+        cancelledBeforeArm = true
+        let cont = continuation
+        continuation = nil
+        let t = timer
+        timer = nil
+        let phId = requestID
+        requestID = nil
+        let vnReq = activeVNRequest
+        activeVNRequest = nil
+        lock.unlock()
+        t?.cancel()
+        if let phId {
+            PHImageManager.default().cancelImageRequest(phId)
+        }
+        vnReq?.cancel()
+        cont?.resume(throwing: CancellationError())
     }
 }
 
-enum PhotoError: Error{
+enum PhotoError: Error {
     case cgImageConvertFailed
     case classificationTimedOut
     case imageLoadTimedOut
+}
+
+struct LoadedPhotoFrame: @unchecked Sendable {
+    let cgImage: CGImage
+    let orientation: CGImagePropertyOrientation
 }
 
 struct PhotoIndexPayload: Sendable {
@@ -35,109 +133,93 @@ struct PhotoIndexPayload: Sendable {
     let legacyLabels: [String]
 }
 
-extension Photo{
-    func loadCgImage(maxDimension: CGFloat? = nil) async throws -> CGImage{
+extension UIImage.Orientation {
+    nonisolated var cgImagePropertyOrientation: CGImagePropertyOrientation {
+        switch self {
+        case .up: return .up
+        case .down: return .down
+        case .left: return .left
+        case .right: return .right
+        case .upMirrored: return .upMirrored
+        case .downMirrored: return .downMirrored
+        case .leftMirrored: return .leftMirrored
+        case .rightMirrored: return .rightMirrored
+        @unknown default: return .up
+        }
+    }
+}
+
+extension Photo {
+    /// EXIF 회전 복사본 없이 (CGImage, CGImagePropertyOrientation) Zero-Copy 반환 + 진짜 5초 조기 타임아웃/취소
+    func loadPhotoFrame(maxDimension: CGFloat? = 896, timeoutSeconds: Double = 5.0) async throws -> LoadedPhotoFrame {
         let asset = self.asset
-        return try await withThrowingTaskGroup(of: CGImage.self) { group in
-            group.addTask {
-                try await Self.requestCgImage(for: asset, maxDimension: maxDimension)
-            }
+        let gate = ContinuationGate<LoadedPhotoFrame>()
 
-            group.addTask {
-                try await Task.sleep(nanoseconds: 5_000_000_000)
-                throw PhotoError.imageLoadTimedOut
-            }
+        return try await withTaskCancellationHandler {
+            try await withCheckedThrowingContinuation { continuation in
+                let timer = DispatchSource.makeTimerSource(queue: DispatchQueue.global(qos: .utility))
+                timer.schedule(deadline: .now() + timeoutSeconds)
+                timer.setEventHandler {
+                    gate.resume(throwing: PhotoError.imageLoadTimedOut)
+                }
+                gate.arm(continuation: continuation, timer: timer)
+                timer.resume()
 
-            defer { group.cancelAll() }
-            guard let result = try await group.next() else {
-                throw PhotoError.cgImageConvertFailed
+                let options = PHImageRequestOptions()
+                options.deliveryMode = .highQualityFormat
+                options.resizeMode = maxDimension == nil ? .none : .exact
+                options.isSynchronous = false
+                options.isNetworkAccessAllowed = false
+
+                let targetSize: CGSize = if let maxDimension {
+                    CGSize(width: maxDimension, height: maxDimension)
+                } else {
+                    PHImageManagerMaximumSize
+                }
+
+                let reqID = PHImageManager.default().requestImage(
+                    for: asset,
+                    targetSize: targetSize,
+                    contentMode: .aspectFit,
+                    options: options
+                ) { uiImage, info in
+                    if (info?[PHImageResultIsDegradedKey] as? Bool) == true {
+                        return
+                    }
+                    if (info?[PHImageCancelledKey] as? Bool) == true {
+                        gate.resume(throwing: CancellationError())
+                        return
+                    }
+                    if let error = info?[PHImageErrorKey] as? Error {
+                        gate.resume(throwing: error)
+                        return
+                    }
+                    if let uiImage, let cg = uiImage.cgImage {
+                        let frame = LoadedPhotoFrame(
+                            cgImage: cg,
+                            orientation: uiImage.imageOrientation.cgImagePropertyOrientation
+                        )
+                        gate.resume(returning: frame)
+                    } else {
+                        gate.resume(throwing: PhotoError.cgImageConvertFailed)
+                    }
+                }
+                gate.setRequestID(reqID)
             }
-            return result
+        } onCancel: {
+            gate.cancel()
         }
     }
 
-    private nonisolated static func requestCgImage(for asset: PHAsset, maxDimension: CGFloat?) async throws -> CGImage {
-        let phImageManager = PHImageManager.default()
-        let phImageOption = PHImageRequestOptions()
-
-        phImageOption.deliveryMode = .highQualityFormat
-        phImageOption.resizeMode = maxDimension == nil ? .none : .fast
-        phImageOption.isSynchronous = false
-        phImageOption.isNetworkAccessAllowed = false
-
-        let targetSize: CGSize = if let maxDimension {
-            CGSize(width: maxDimension, height: maxDimension)
-        } else {
-            PHImageManagerMaximumSize
-        }
-
-        return try await withCheckedThrowingContinuation { continuation in
-            let gate = ContinuationGate()
-
-            phImageManager.requestImage(
-                for: asset,
-                targetSize: targetSize,
-                contentMode: .aspectFit,
-                options: phImageOption
-            ) { uiImage, info in
-                // 저해상도 임시 썸네일은 건너뛰고 고화질 원본 프레임만 임베딩 추출
-                if (info?[PHImageResultIsDegradedKey] as? Bool) == true {
-                    return
-                }
-                if (info?[PHImageCancelledKey] as? Bool) == true {
-                    if gate.tryAcquire() {
-                        continuation.resume(throwing: PhotoError.cgImageConvertFailed)
-                    }
-                    return
-                }
-                if let error = info?[PHImageErrorKey] as? Error {
-                    if gate.tryAcquire() {
-                        continuation.resume(throwing: error)
-                    }
-                    return
-                }
-
-                if let uiImage {
-                    if let upright = Self.normalizedUprightCGImage(from: uiImage) {
-                        if gate.tryAcquire() {
-                            continuation.resume(returning: upright)
-                        }
-                    } else if let cgImage = uiImage.cgImage {
-                        if gate.tryAcquire() {
-                            continuation.resume(returning: cgImage)
-                        }
-                    } else if gate.tryAcquire() {
-                        continuation.resume(throwing: PhotoError.cgImageConvertFailed)
-                    }
-                } else if gate.tryAcquire() {
-                    continuation.resume(throwing: PhotoError.cgImageConvertFailed)
-                }
-            }
-        }
-    }
-
-    // 세로로 촬영된 iPhone 사진의 EXIF 회전 정보를 반영해 정방향 CGImage로 정규화
-    private nonisolated static func normalizedUprightCGImage(from image: UIImage) -> CGImage? {
-        if image.imageOrientation == .up, let cg = image.cgImage {
-            return cg
-        }
-        let format = UIGraphicsImageRendererFormat.default()
-        format.scale = 1.0
-        format.opaque = true
-        let renderer = UIGraphicsImageRenderer(size: image.size, format: format)
-        let rendered = renderer.image { _ in
-            image.draw(in: CGRect(origin: .zero, size: image.size))
-        }
-        return rendered.cgImage
+    func loadCgImage(maxDimension: CGFloat? = nil) async throws -> CGImage {
+        let frame = try await loadPhotoFrame(maxDimension: maxDimension)
+        return frame.cgImage
     }
 }
 
 struct PhotoToLabelService {
     private let ocrService = PhotoOCRService()
 
-    /// 통합 온디바이스 인덱싱 (단독 호출용):
-    /// - Core ML SigLIP 2 모델이 번들에 있으면: 이미지 임베딩 추출 + Vision OCR 수행
-    /// - 모델이 아직 없으면: Vision OCR + 기존 VNClassifyImageRequest(폴백) 수행
     func indexPhoto(photo: Photo, useCoreML: Bool, needsLegacyLabels: Bool) async -> PhotoIndexPayload? {
         #if targetEnvironment(simulator)
         return PhotoIndexPayload(
@@ -146,16 +228,15 @@ struct PhotoToLabelService {
             legacyLabels: needsLegacyLabels ? ["시뮬레이터 미리보기"] : []
         )
         #else
-        // 896px는 1024px 대비 픽셀/RAM 25% 절감하면서 한글·영문 OCR과 384px ViT 정밀도를 100% 보존
-        guard let cgImage = try? await photo.loadCgImage(maxDimension: 896) else {
+        guard let frame = try? await photo.loadPhotoFrame(maxDimension: 896) else {
             return nil
         }
-        return await indexLoadedPhoto(cgImage: cgImage, useCoreML: useCoreML, needsLegacyLabels: needsLegacyLabels)
+        return await indexLoadedFrame(frame: frame, useCoreML: useCoreML, needsLegacyLabels: needsLegacyLabels)
         #endif
     }
 
-    /// 이미 프리페치(디코드 + EXIF 정방향 보정)된 CGImage에 대해 Core ML(ANE) + Vision OCR을 병렬 실행
-    func indexLoadedPhoto(cgImage: CGImage, useCoreML: Bool, needsLegacyLabels: Bool) async -> PhotoIndexPayload {
+    /// 이미 프리페치된 Zero-Copy 프레임에 대해 Core ML(ANE) + Vision OCR 병렬 실행
+    func indexLoadedFrame(frame: LoadedPhotoFrame, useCoreML: Bool, needsLegacyLabels: Bool) async -> PhotoIndexPayload {
         #if targetEnvironment(simulator)
         return PhotoIndexPayload(
             embedding: [],
@@ -167,99 +248,69 @@ struct PhotoToLabelService {
 
         if useCoreML {
             async let embeddingTask: [Float] = Task.detached(priority: .userInitiated) {
-                (try? GraphosCoreMLModelProvider.shared.encodeImage(cgImage)) ?? []
+                (try? GraphosCoreMLModelProvider.shared.encodeImage(frame.cgImage, orientation: frame.orientation)) ?? []
             }.value
-            async let ocrTask: String = ocrService.recognizeText(in: cgImage)
+            async let ocrTask: String = ocrService.recognizeText(in: frame.cgImage, orientation: frame.orientation)
 
             let (embedding, ocrText) = await (embeddingTask, ocrTask)
-            return PhotoIndexPayload(
-                embedding: embedding,
-                ocrText: ocrText,
-                legacyLabels: []
-            )
+            return PhotoIndexPayload(embedding: embedding, ocrText: ocrText, legacyLabels: [])
         } else {
-            async let ocrTask: String = ocrService.recognizeText(in: cgImage)
+            async let ocrTask: String = ocrService.recognizeText(in: frame.cgImage, orientation: frame.orientation)
             async let labelsTask: [String] = {
                 guard needsLegacyLabels else { return [] }
-                return (try? await Self.classifyWithTimeout(cgImage: cgImage)) ?? []
+                return (try? await Self.classifyWithTimeout(frame: frame)) ?? []
             }()
 
             let (ocrText, legacyLabels) = await (ocrTask, labelsTask)
-            return PhotoIndexPayload(
-                embedding: [],
-                ocrText: ocrText,
-                legacyLabels: legacyLabels
-            )
+            return PhotoIndexPayload(embedding: [], ocrText: ocrText, legacyLabels: legacyLabels)
         }
         #endif
     }
 
-    func convertPhotoToLabel(photo: Photo) async throws -> [String]{
+    func convertPhotoToLabel(photo: Photo) async throws -> [String] {
         #if targetEnvironment(simulator)
-        // 시뮬레이터의 Vision on-device 추론(Neural Engine 에뮬레이션)이 응답 없이
-        // 멈추는 경우가 있어(espresso context 생성 실패), 타임아웃으로도 우회가 안 됨.
-        // 시뮬레이터 빌드에서는 실제 추론 없이 플레이스홀더 라벨을 반환하고,
-        // 실기기 빌드는 아래의 실제 Vision 파이프라인을 그대로 사용함.
         return ["시뮬레이터 미리보기"]
         #else
-        let cgImage = try await photo.loadCgImage(maxDimension: 1024)
-        return try await Self.classifyWithTimeout(cgImage: cgImage)
+        let frame = try await photo.loadPhotoFrame(maxDimension: 896)
+        return try await Self.classifyWithTimeout(frame: frame)
         #endif
     }
 
-    private nonisolated static func classifyWithTimeout(cgImage: CGImage) async throws -> [String] {
-        try await withThrowingTaskGroup(of: [String].self) { group in
-            group.addTask {
-                try await Self.classify(cgImage: cgImage)
-            }
+    private nonisolated static func classifyWithTimeout(frame: LoadedPhotoFrame, timeoutSeconds: Double = 4.0) async throws -> [String] {
+        let gate = ContinuationGate<[String]>()
+        return try await withTaskCancellationHandler {
+            try await withCheckedThrowingContinuation { continuation in
+                let timer = DispatchSource.makeTimerSource(queue: DispatchQueue.global(qos: .utility))
+                timer.schedule(deadline: .now() + timeoutSeconds)
+                timer.setEventHandler {
+                    gate.resume(throwing: PhotoError.classificationTimedOut)
+                }
+                gate.arm(continuation: continuation, timer: timer)
+                timer.resume()
 
-            group.addTask {
-                try await Task.sleep(nanoseconds: 4_000_000_000)
-                throw PhotoError.classificationTimedOut
-            }
-
-            defer { group.cancelAll() }
-            return try await group.next() ?? []
-        }
-    }
-
-    // Vision의 perform(_:)은 동기 블로킹 호출이라 Swift 동시성의 협력형 스레드풀에서
-    // 직접 실행하면(Task.detached) 풀 전체가 굶주릴 수 있음 — 전용 GCD 스레드에서 실행해
-    // 타임아웃 Task가 항상 정상적으로 경합할 수 있도록 함
-    private nonisolated static func classify(cgImage: CGImage) async throws -> [String] {
-        try await withCheckedThrowingContinuation { continuation in
-            DispatchQueue.global(qos: .userInitiated).async {
-                let classifyRequest = VNClassifyImageRequest()
-                // VNClassifyImageRequest의 범용 taxonomy에는 "기프티콘"/쿠폰/상품권 같은
-                // 개념이 아예 없어서, 사진에 찍힌 실제 사물(예: 초콜릿 사진이 그려진
-                // 기프티콘)로만 분류되고 검색이 안 되는 문제가 있었음. 대신 이런 모바일
-                // 쿠폰류는 거의 항상 교환용 바코드/QR이 박혀있다는 점을 이용해, 전용
-                // 바코드 감지기로 "barcode" 라벨을 보조적으로 합성해 붙임(완벽한 매칭은
-                // 아니고 휴리스틱)
-                let barcodeRequest = VNDetectBarcodesRequest()
-                let handler = VNImageRequestHandler(cgImage: cgImage, options: [:])
-
-                do {
-                    try handler.perform([classifyRequest, barcodeRequest])
-
-                    // Vision의 VNClassifyImageRequest는 "document"/"text"처럼 넓은 범주가
-                    // 0.5 언저리 신뢰도로 잘 튀는 경향이 있어, 실기기 테스트에서 거의 모든
-                    // 사진에 "document"가 붙는 문제가 보고됨. 임계값을 0.6으로 올려 낮은
-                    // 신뢰도의 잡음성 라벨을 우선 줄임 - 실기기에서 재검증 필요
-                    var labels = (classifyRequest.results ?? [])
-                        .filter { $0.confidence > 0.6 }
-                        .prefix(10)
-                        .map { $0.identifier }
-
-                    if !(barcodeRequest.results ?? []).isEmpty, !labels.contains("barcode") {
-                        labels.append("barcode")
+                DispatchQueue.global(qos: .userInitiated).async {
+                    autoreleasepool {
+                        let classifyRequest = VNClassifyImageRequest()
+                        gate.setVNRequest(classifyRequest)
+                        let handler = VNImageRequestHandler(cgImage: frame.cgImage, orientation: frame.orientation, options: [:])
+                        do {
+                            try handler.perform([classifyRequest])
+                            gate.setVNRequest(nil)
+                            let observations = classifyRequest.results ?? []
+                            let labels = observations
+                                .filter { $0.confidence >= 0.45 }
+                                .prefix(12)
+                                .map { $0.identifier.replacingOccurrences(of: "_", with: " ") }
+                            gate.resume(returning: Array(labels))
+                        } catch {
+                            gate.setVNRequest(nil)
+                            gate.resume(throwing: error)
+                        }
                     }
-
-                    continuation.resume(returning: labels)
-                } catch {
-                    continuation.resume(throwing: error)
                 }
             }
+        } onCancel: {
+            gate.cancel()
         }
     }
 }

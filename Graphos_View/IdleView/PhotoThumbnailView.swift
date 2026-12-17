@@ -39,11 +39,16 @@ struct PhotoThumbnailView: View {
             loadFailed = false
 
             if let result = await PhotoImageLoader.loadImage(for: photo, targetSize: targetSize) {
+                guard !Task.isCancelled else { return }
                 image = result
             } else {
+                guard !Task.isCancelled else { return }
                 loadFailed = true
 
-                if !PhotoImageLoader.exists(photo) {
+                let stillExists = await Task.detached(priority: .utility) {
+                    PhotoImageLoader.exists(photo)
+                }.value
+                if !stillExists && !Task.isCancelled {
                     onDeleted?()
                 }
             }

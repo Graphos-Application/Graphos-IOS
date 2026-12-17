@@ -28,6 +28,10 @@ on:
           - accuracy_so400m384
           - accuracy_so400m384_v4
           - accuracy_so400m384_v5
+          - accuracy_so400m384_v6_teacher
+          - v6_student_base384
+          - v6_student_base256
+          - v6_student_large256
       quantize:
         description: "Core ML weight quantization"
         required: false
@@ -134,7 +138,7 @@ jobs:
           fi
 
           echo "=== Verify compiled Core ML models inside Graphos.app ==="
-          ls -lh "$APP_PATH" | grep -E "Graphos|mlmodelc|tokenizer" || true
+          ls -lh "$APP_PATH" | grep -E "Graphos|mlmodelc|tokenizer|graphos_metadata" || true
 
           rm -rf dist Graphos-unsigned.ipa
           mkdir -p dist/Payload

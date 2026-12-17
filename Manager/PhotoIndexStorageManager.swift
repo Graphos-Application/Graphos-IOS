@@ -59,21 +59,25 @@ struct PhotoIndexStorageManager {
         try? modelContext.save()
     }
 
-    /// 다수 레코드를 단일 SQLite 트랜잭션으로 일괄 저장 (장당 fsync 제거 -> 인덱싱 I/O 10배 절감)
+    /// 다수 레코드를 단일 IN 쿼리 + 단일 SQLite 트랜잭션으로 일괄 저장 (N+1 fetch 및 장당 fsync 제거)
     func upsertRecordsBatch(_ records: [IndexedPhotoRecord]) async {
         guard !records.isEmpty else { return }
         let now = Date()
+        let batchIds = records.map(\.id)
+        let descriptor = FetchDescriptor<PhotoEmbedding>(
+            predicate: #Predicate<PhotoEmbedding> { item in
+                batchIds.contains(item.id)
+            }
+        )
+        let existingRows = (try? modelContext.fetch(descriptor)) ?? []
+        var existingById = Dictionary<String, PhotoEmbedding>(minimumCapacity: existingRows.count)
+        for row in existingRows {
+            existingById[row.id] = row
+        }
+
         for rec in records {
             let encoded = PhotoEmbedding.encodeVector(rec.vector)
-            let targetId = rec.id
-            var descriptor = FetchDescriptor<PhotoEmbedding>(
-                predicate: #Predicate<PhotoEmbedding> { item in
-                    item.id == targetId
-                }
-            )
-            descriptor.fetchLimit = 1
-
-            if let existing = (try? modelContext.fetch(descriptor))?.first {
+            if let existing = existingById[rec.id] {
                 existing.modelSignature = rec.modelSignature
                 existing.embeddingData = encoded
                 existing.ocrText = rec.ocrText
@@ -86,6 +90,7 @@ struct PhotoIndexStorageManager {
                     ocrText: rec.ocrText
                 )
                 modelContext.insert(newItem)
+                existingById[rec.id] = newItem
             }
         }
         try? modelContext.save()

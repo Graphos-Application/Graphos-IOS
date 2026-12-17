@@ -193,7 +193,13 @@ struct SearchingView: View {
                         LazyVGrid(columns: columns, spacing: gridSpacing) {
                             ForEach(results) { photo in
                                 ZStack(alignment: .topLeading) {
-                                    PhotoGridCell(photo: photo, size: cellSide)
+                                    PhotoGridCell(
+                                        photo: photo,
+                                        size: cellSide,
+                                        onOpen: { mainViewModel.openPhotoDetail(photo: photo) },
+                                        onEditTags: { mainViewModel.editingPhoto = photo },
+                                        onDeleted: { Task { await mainViewModel.removePhoto(id: photo.id) } }
+                                    )
                                     if showScoreBadges, let hit = mainViewModel.lastSearchHitsById[photo.id] {
                                         searchHitBadge(hit)
                                             .padding(4)

@@ -2,7 +2,9 @@
 //  PhotoIndexStorageManager.swift
 //  Graphos
 //
-//  SwiftData에 저장된 SigLIP 2 이미지 임베딩 및 OCR 텍스트 CRUD 관리
+//  SwiftData에 저장된 SigLIP 2 이미지 임베딩(Float16) 및 OCR 텍스트 CRUD 관리
+//  P2 아키텍처 최적화: @ModelActor 백그라운드 액터로 분리해 5,000장+ 보관함의
+//  초기 로드·Float16 디코딩·OCR 토큰 캐싱·배치 저장을 @MainActor(120Hz UI)에서 완전 격리
 //
 
 import Foundation
@@ -13,7 +15,7 @@ struct IndexedPhotoRecord: Sendable {
     let modelSignature: String
     let vector: [Float]
     let ocrText: String
-    /// 검색 시 매번 전체 라이브러리 NFKC/토큰화를 반복하지 않도록 생성 시 1회 캐싱
+    /// 검색 시 매번 전체 라이브러리 NFKC/토큰화를 반복하지 않도록 백그라운드 로드/생성 시 1회 캐싱
     let normalizedOcrText: String
     let ocrWordSet: Set<String>
 
@@ -33,11 +35,9 @@ struct IndexedPhotoRecord: Sendable {
     }
 }
 
-@MainActor
-struct PhotoIndexStorageManager {
-    private let modelContext: ModelContext = ModelContext(MainView.modelContainer)
-
-    func loadAllRecords() async -> [IndexedPhotoRecord] {
+@ModelActor
+private actor PhotoIndexStorageActor {
+    func loadAllRecords() -> [IndexedPhotoRecord] {
         let descriptor = FetchDescriptor<PhotoEmbedding>()
         let rows = (try? modelContext.fetch(descriptor)) ?? []
         return rows.map { row in
@@ -50,7 +50,7 @@ struct PhotoIndexStorageManager {
         }
     }
 
-    func upsertRecord(id: String, modelSignature: String, vector: [Float], ocrText: String) async {
+    func upsertRecord(id: String, modelSignature: String, vector: [Float], ocrText: String) {
         let encoded = PhotoEmbedding.encodeVector(vector)
         var descriptor = FetchDescriptor<PhotoEmbedding>(
             predicate: #Predicate<PhotoEmbedding> { item in
@@ -77,8 +77,8 @@ struct PhotoIndexStorageManager {
         try? modelContext.save()
     }
 
-    /// 다수 레코드를 단일 IN 쿼리 + 단일 SQLite 트랜잭션으로 일괄 저장 (N+1 fetch 및 장당 fsync 제거)
-    func upsertRecordsBatch(_ records: [IndexedPhotoRecord]) async {
+    /// 다수 레코드를 백그라운드 컨텍스트에서 단일 IN 쿼리 + 단일 SQLite 트랜잭션으로 일괄 저장
+    func upsertRecordsBatch(_ records: [IndexedPhotoRecord]) {
         guard !records.isEmpty else { return }
         let now = Date()
         let batchIds = records.map(\.id)
@@ -114,7 +114,7 @@ struct PhotoIndexStorageManager {
         try? modelContext.save()
     }
 
-    func deleteRecord(id: String) async {
+    func deleteRecord(id: String) {
         var descriptor = FetchDescriptor<PhotoEmbedding>(
             predicate: #Predicate<PhotoEmbedding> { item in
                 item.id == id
@@ -128,7 +128,7 @@ struct PhotoIndexStorageManager {
         }
     }
 
-    func deleteOrphanedRecords(activePhotoIds: [String]) async {
+    func deleteOrphanedRecords(activePhotoIds: [String]) {
         let activeSet = Set(activePhotoIds)
         let descriptor = FetchDescriptor<PhotoEmbedding>()
         let rows = (try? modelContext.fetch(descriptor)) ?? []
@@ -141,5 +141,34 @@ struct PhotoIndexStorageManager {
         if changed {
             try? modelContext.save()
         }
+    }
+}
+
+/// 기존 호출부 호환을 유지하면서 모든 SwiftData I/O를 백그라운드 @ModelActor로 위임하는 Sendable 파사드
+struct PhotoIndexStorageManager: Sendable {
+    private let actor: PhotoIndexStorageActor
+
+    nonisolated init(modelContainer: ModelContainer = MainView.modelContainer) {
+        self.actor = PhotoIndexStorageActor(modelContainer: modelContainer)
+    }
+
+    nonisolated func loadAllRecords() async -> [IndexedPhotoRecord] {
+        await actor.loadAllRecords()
+    }
+
+    nonisolated func upsertRecord(id: String, modelSignature: String, vector: [Float], ocrText: String) async {
+        await actor.upsertRecord(id: id, modelSignature: modelSignature, vector: vector, ocrText: ocrText)
+    }
+
+    nonisolated func upsertRecordsBatch(_ records: [IndexedPhotoRecord]) async {
+        await actor.upsertRecordsBatch(records)
+    }
+
+    nonisolated func deleteRecord(id: String) async {
+        await actor.deleteRecord(id: id)
+    }
+
+    nonisolated func deleteOrphanedRecords(activePhotoIds: [String]) async {
+        await actor.deleteOrphanedRecords(activePhotoIds: activePhotoIds)
     }
 }

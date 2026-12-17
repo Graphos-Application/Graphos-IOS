@@ -231,8 +231,14 @@ struct IdleView: View {
             ScrollView {
                 LazyVGrid(columns: columns, spacing: gridSpacing) {
                     ForEach(mainViewModel.displayPhotos) { photo in
-                        PhotoGridCell(photo: photo, size: cellSide)
-                            .id(photo.id)
+                        PhotoGridCell(
+                            photo: photo,
+                            size: cellSide,
+                            onOpen: { mainViewModel.openPhotoDetail(photo: photo) },
+                            onEditTags: { mainViewModel.editingPhoto = photo },
+                            onDeleted: { Task { await mainViewModel.removePhoto(id: photo.id) } }
+                        )
+                        .id(photo.id)
                     }
                 }
                 .padding(.top, headerHeight)

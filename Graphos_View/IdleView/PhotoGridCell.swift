@@ -3,28 +3,26 @@
 //  Graphos_UI
 //
 //  Created by Potatostore on 8/24/26.
+//  P2 최적화: @EnvironmentObject(MainViewModel) 구독을 제거하고 순수 액션 클로저만 주입받아
+//  백그라운드 인덱싱 진행률 갱신 중에도 그리드 셀 재평가(body recomputation) 0회 유지
 //
 
 import SwiftUI
 
 struct PhotoGridCell: View {
-    @EnvironmentObject var mainViewModel: MainViewModel
     let photo: DisplayPhoto
     let size: CGFloat
+    let onOpen: () -> Void
+    let onEditTags: () -> Void
+    let onDeleted: () -> Void
 
-    // 셀마다 GeometryReader를 두면 LazyVGrid가 계산하는 레이아웃 크기와 실제
-    // 탭 히트 테스트 영역이 한 박자씩 어긋나서(위쪽을 눌러야 이 사진이 열리고
-    // 아래쪽을 누르면 다음 행 사진이 열리는 증상) 그리드 전체에서 계산한 고정
-    // 크기를 그대로 받아 씀
     private var cellSize: CGSize { CGSize(width: size, height: size) }
 
     var body: some View {
         PhotoThumbnailView(
             photo: photo.photo,
             targetSize: cellSize,
-            onDeleted: {
-                Task { await mainViewModel.removePhoto(id: photo.id) }
-            }
+            onDeleted: onDeleted
         )
         .frame(width: size, height: size)
         .clipped()
@@ -32,17 +30,17 @@ struct PhotoGridCell: View {
         .onAppear { PhotoImageLoader.startCaching(for: photo.photo, targetSize: cellSize) }
         .onDisappear { PhotoImageLoader.stopCaching(for: photo.photo, targetSize: cellSize) }
         .onTapGesture {
-            mainViewModel.openPhotoDetail(photo: photo)
+            onOpen()
         }
         .contextMenu(menuItems: {
             Button {
-                mainViewModel.openPhotoDetail(photo: photo)
+                onOpen()
             } label: {
                 SwiftUI.Label("사진 보기", systemImage: "arrow.up.left.and.arrow.down.right")
             }
 
             Button {
-                mainViewModel.editingPhoto = photo
+                onEditTags()
             } label: {
                 SwiftUI.Label("태그 편집", systemImage: "tag")
             }

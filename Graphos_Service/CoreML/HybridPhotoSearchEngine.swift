@@ -69,12 +69,13 @@ struct HybridPhotoSearchEngine {
         return false
     }
 
-    /// SigLIP 2 임베딩 코사인 유사도 + 코퍼스 IDF 기반 OCR 정밀 일치 + 수동 태그 일치를 결합해 반환
+    /// SigLIP 2 임베딩 코사인 유사도 + 코퍼스 IDF 기반 OCR 정밀 일치 + 수동 태그 + 시각 문서 게이트 결합
     nonisolated static func rank(
         query: String,
         queryEmbedding: [Float]?,
         candidates: [SearchCandidate],
         recordsById: [String: IndexedPhotoRecord],
+        documentPrototypeEmbedding: [Float]? = nil,
         maxResults: Int = 40
     ) -> [SearchHit] {
         let normalizedQuery = query
@@ -192,12 +193,29 @@ struct HybridPhotoSearchEngine {
                 }
             }
 
-            // 2.5) 밀집 텍스트 문서/필기(굿노트·메모·캡처) 오탐 억제:
-            //      사진에 글자가 빽빽한데(>=45자) 검색어가 문서 의도도 아니고 OCR에도 안 걸렸다면
-            //      시각 사물("타이어", "기타" 등) 검색에 필기/캡처가 끼지 않도록 소폭 감점
+            // 2.5) 문서/필기/스크린샷 오탐 이중 차단 게이트 (OCR 밀집도 + 시각 임베딩 프로토타입):
+            //      검색어가 문서 의도도 아니고 OCR에도 안 걸렸다면,
+            //      (a) 글자가 빽빽한 사진(>=45자) 또는
+            //      (b) OCR이 덜 잡힌 손글씨/수학 필기라도 AI 자체가 "문서/필기"로 강하게 인식(docSim >= 0.132 & docSim > visualScore + 0.015)하면
+            //      시각 사물("타이어", "기타" 등) 검색에 끼지 않도록 억제
             var adjustedVisualScore = visualScore
-            if hasVisual, !ocrMatched, !isDocumentQuery, ocrLower.count >= 45 {
-                adjustedVisualScore -= 0.024
+            if hasVisual, !ocrMatched, !isDocumentQuery {
+                var isVisualDocument = false
+                if let docProto = documentPrototypeEmbedding,
+                   let pVec = record?.vector,
+                   docProto.count == queryDim,
+                   pVec.count == queryDim {
+                    var docSim: Float = 0
+                    vDSP_dotpr(docProto, 1, pVec, 1, &docSim, vDSP_Length(queryDim))
+                    if docSim >= 0.132 && docSim > visualScore + 0.015 {
+                        isVisualDocument = true
+                    }
+                }
+                if isVisualDocument {
+                    adjustedVisualScore -= 0.032
+                } else if ocrLower.count >= 45 {
+                    adjustedVisualScore -= 0.024
+                }
             }
 
             if hasVisual || ocrMatched || tagMatched {

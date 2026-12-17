@@ -9,6 +9,7 @@ import Foundation
 import Photos
 import Combine
 import SwiftUI
+import CoreGraphics
 
 struct PhotoDetailContext: Identifiable {
     let photos: [DisplayPhoto]
@@ -225,17 +226,29 @@ class MainViewModel: ObservableObject {
         let labelService = photoToLabelService
         let labelStorage = appStorageManager
         let indexStorage = photoIndexStorageManager
-        let maxConcurrent = coreMLActive
-            ? (GraphosCoreMLModelProvider.shared.imageSize >= 384 ? 1 : 2)
-            : 4
+        let isCompactCoreML = coreMLActive && GraphosCoreMLModelProvider.shared.isCompactModel
+        let maxConcurrent = coreMLActive ? (isCompactCoreML ? 2 : 1) : 4
+        let dbFlushBatchSize = 10
 
         indexingTask = Task { @MainActor [weak self] in
             guard let self else { return }
+            var pendingDbWrites: [IndexedPhotoRecord] = []
+            pendingDbWrites.reserveCapacity(dbFlushBatchSize)
+
+            func flushDbWrites() async {
+                guard !pendingDbWrites.isEmpty else { return }
+                let toWrite = pendingDbWrites
+                pendingDbWrites.removeAll(keepingCapacity: true)
+                await indexStorage.upsertRecordsBatch(toWrite)
+            }
+
             defer {
                 self.indexingTask = nil
                 self.isBackgroundIndexing = false
                 if self.remainingToIndexCount == 0 {
-                    GraphosCoreMLModelProvider.shared.unloadImageModel()
+                    if !isCompactCoreML {
+                        GraphosCoreMLModelProvider.shared.unloadImageModel()
+                    }
                     BackgroundIndexingCoordinator.shared.scheduleProcessingTaskIfNeeded(remainingCount: 0)
                     BackgroundIndexingCoordinator.shared.endForegroundContinuationTask()
                 }
@@ -243,35 +256,71 @@ class MainViewModel: ObservableObject {
 
             var pending = targetsToIndex[...]
 
-            while !pending.isEmpty, !Task.isCancelled {
-                // 사용자가 검색 중이거나 직전 검색 직후 6초 동안은 TextEncoder 메모리 충돌을 막기 위해 잠시 양보
-                while (self.isSearching || Date() < self.pauseIndexingUntil), !Task.isCancelled {
-                    try? await Task.sleep(nanoseconds: 250_000_000)
-                }
-                if Task.isCancelled { break }
+            struct PrefetchItem: Sendable {
+                let id: String
+                let photo: Photo
+                let needsLegacy: Bool
+            }
 
+            // 프리페치 파이프라인: 현재 배치가 ANE/Vision에서 추론되는 동안 다음 배치의 CGImage를 백그라운드에서 미리 디코드
+            func popBatch() -> [PrefetchItem] {
                 let batchCount = min(maxConcurrent, pending.count)
-                var batch: [DisplayPhoto] = []
+                var batch: [PrefetchItem] = []
                 batch.reserveCapacity(batchCount)
                 for _ in 0..<batchCount {
                     if let next = pending.popFirst() {
-                        batch.append(next)
+                        let needsLegacy = !coreMLActive && next.label.labels.isEmpty
+                        batch.append(PrefetchItem(id: next.id, photo: next.photo, needsLegacy: needsLegacy))
                     }
                 }
+                return batch
+            }
+
+            func startPrefetch(_ batch: [PrefetchItem]) -> Task<[(PrefetchItem, CGImage?)], Never> {
+                Task.detached(priority: .utility) {
+                    var loaded: [(PrefetchItem, CGImage?)] = []
+                    loaded.reserveCapacity(batch.count)
+                    for item in batch {
+                        if Task.isCancelled { break }
+                        let cg = try? await item.photo.loadCgImage(maxDimension: 896)
+                        loaded.append((item, cg))
+                    }
+                    return loaded
+                }
+            }
+
+            let firstBatch = popBatch()
+            var prefetchedTask: Task<[(PrefetchItem, CGImage?)], Never>? = firstBatch.isEmpty ? nil : startPrefetch(firstBatch)
+
+            while let activePrefetch = prefetchedTask, !Task.isCancelled {
+                // 사용자가 검색 중이거나 직전 검색 직후에는 대형 모델 메모리 충돌 방지를 위해 잠시 양보
+                if self.isSearching || Date() < self.pauseIndexingUntil {
+                    await flushDbWrites()
+                    while (self.isSearching || Date() < self.pauseIndexingUntil), !Task.isCancelled {
+                        try? await Task.sleep(nanoseconds: 200_000_000)
+                    }
+                }
+                if Task.isCancelled {
+                    activePrefetch.cancel()
+                    break
+                }
+
+                let loadedBatch = await activePrefetch.value
+
+                // 다음 배치를 즉시 프리페치 시작해 ANE 추론과 CPU/디스크 디코드를 완전 겹치기(overlap)
+                let nextBatch = popBatch()
+                prefetchedTask = nextBatch.isEmpty ? nil : startPrefetch(nextBatch)
 
                 await withTaskGroup(of: (id: String, payload: PhotoIndexPayload, needsLegacy: Bool)?.self) { group in
-                    for target in batch {
-                        let needsLegacy = !coreMLActive && target.label.labels.isEmpty
+                    for (item, cgImage) in loadedBatch {
                         group.addTask {
-                            guard !Task.isCancelled else { return nil }
-                            guard let payload = await labelService.indexPhoto(
-                                photo: target.photo,
+                            guard !Task.isCancelled, let cgImage else { return nil }
+                            let payload = await labelService.indexLoadedPhoto(
+                                cgImage: cgImage,
                                 useCoreML: coreMLActive,
-                                needsLegacyLabels: needsLegacy
-                            ) else {
-                                return nil
-                            }
-                            return (target.id, payload, needsLegacy)
+                                needsLegacyLabels: item.needsLegacy
+                            )
+                            return (item.id, payload, item.needsLegacy)
                         }
                     }
 
@@ -290,19 +339,20 @@ class MainViewModel: ObservableObject {
                                 ocrText: result.payload.ocrText
                             )
                             self.indexedRecords[result.id] = record
-                            await indexStorage.upsertRecord(
-                                id: record.id,
-                                modelSignature: record.modelSignature,
-                                vector: record.vector,
-                                ocrText: record.ocrText
-                            )
+                            pendingDbWrites.append(record)
                         }
 
                         self.remainingToIndexCount = max(0, self.remainingToIndexCount - 1)
                         self.indexedPhotoCount = min(self.totalPhotoCount, self.indexedPhotoCount + 1)
                     }
                 }
+
+                if pendingDbWrites.count >= dbFlushBatchSize {
+                    await flushDbWrites()
+                }
             }
+
+            await flushDbWrites()
         }
 
         return true
@@ -354,7 +404,8 @@ class MainViewModel: ObservableObject {
         }
 
         isSearching = true
-        pauseIndexingUntil = Date().addingTimeInterval(6.0)
+        let pauseSeconds: TimeInterval = (isCoreMLSearchActive && GraphosCoreMLModelProvider.shared.isCompactModel) ? 0.5 : 6.0
+        pauseIndexingUntil = Date().addingTimeInterval(pauseSeconds)
         searchUnavailableStatus = nil
 
         let photosById = Dictionary(uniqueKeysWithValues: displayPhotos.map { ($0.id, $0) })
@@ -364,15 +415,17 @@ class MainViewModel: ObservableObject {
         let recordsSnapshot = indexedRecords
 
         // 1) 커스텀 Core ML SigLIP 2 모델이 번들에 탑재된 경우:
-        //    100% 오프라인 SigLIP 2 임베딩 + Vision OCR + 수동 태그 하이브리드 검색 (Apple Intelligence 불필요)
+        //    100% 오프라인 SigLIP 2 임베딩 + 시각 문서 게이트 + Vision OCR + 수동 태그 하이브리드 검색
         if isCoreMLSearchActive {
             let hits = await Task.detached(priority: .userInitiated) {
                 let queryEmbedding = try? GraphosCoreMLModelProvider.shared.encodeSearchQuery(trimmedPrompt)
+                let docPrototype = GraphosCoreMLModelProvider.shared.documentPrototypeEmbedding()
                 return HybridPhotoSearchEngine.rank(
                     query: trimmedPrompt,
                     queryEmbedding: queryEmbedding,
                     candidates: candidates,
-                    recordsById: recordsSnapshot
+                    recordsById: recordsSnapshot,
+                    documentPrototypeEmbedding: docPrototype
                 )
             }.value
 

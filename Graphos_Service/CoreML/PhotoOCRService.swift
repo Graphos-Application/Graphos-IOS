@@ -19,20 +19,22 @@ private final class OCRContinuationGate: @unchecked Sendable {
     private var resumed = false
     private var activeRequest: VNRequest?
 
-    func setActiveRequest(_ req: VNRequest?) {
+    nonisolated init() {}
+
+    nonisolated func setActiveRequest(_ req: VNRequest?) {
         lock.lock()
         activeRequest = req
         lock.unlock()
     }
 
-    func cancelActiveRequest() {
+    nonisolated func cancelActiveRequest() {
         lock.lock()
         let req = activeRequest
         lock.unlock()
         req?.cancel()
     }
 
-    func tryAcquire() -> Bool {
+    nonisolated func tryAcquire() -> Bool {
         lock.lock()
         defer { lock.unlock() }
         guard !resumed else { return false }

@@ -139,6 +139,7 @@ final class BackgroundIndexingCoordinator {
             var remaining = pending.count
             var indexedThisRun = 0
 
+            @MainActor
             func flushWrites() async {
                 guard !pendingWrites.isEmpty else { return }
                 let toWrite = pendingWrites

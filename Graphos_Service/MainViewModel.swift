@@ -317,6 +317,7 @@ class MainViewModel: ObservableObject {
             var localIndexed = self.indexedPhotoCount
             var lastProgressPublish = CFAbsoluteTimeGetCurrent()
 
+            @MainActor
             func publishProgressIfNeeded(force: Bool = false) {
                 let now = CFAbsoluteTimeGetCurrent()
                 if force || localRemaining == 0 || (now - lastProgressPublish) >= 0.25 {

@@ -22,7 +22,9 @@ private final class ContinuationGate<T>: @unchecked Sendable {
     private var timer: DispatchSourceTimer?
     private var cancelledBeforeArm = false
 
-    func arm(continuation: CheckedContinuation<T, Error>, timer: DispatchSourceTimer) {
+    nonisolated init() {}
+
+    nonisolated func arm(continuation: CheckedContinuation<T, Error>, timer: DispatchSourceTimer) {
         var shouldResumeCancelled = false
         lock.lock()
         if cancelledBeforeArm {
@@ -38,7 +40,7 @@ private final class ContinuationGate<T>: @unchecked Sendable {
         }
     }
 
-    func setRequestID(_ id: PHImageRequestID) {
+    nonisolated func setRequestID(_ id: PHImageRequestID) {
         var shouldCancelNow = false
         lock.lock()
         requestID = id
@@ -51,7 +53,7 @@ private final class ContinuationGate<T>: @unchecked Sendable {
         }
     }
 
-    func setVNRequest(_ req: VNRequest?) {
+    nonisolated func setVNRequest(_ req: VNRequest?) {
         var shouldCancelNow = false
         lock.lock()
         activeVNRequest = req
@@ -64,7 +66,7 @@ private final class ContinuationGate<T>: @unchecked Sendable {
         }
     }
 
-    func resume(returning value: T) {
+    nonisolated func resume(returning value: T) {
         lock.lock()
         let cont = continuation
         continuation = nil
@@ -76,7 +78,7 @@ private final class ContinuationGate<T>: @unchecked Sendable {
         cont?.resume(returning: value)
     }
 
-    func resume(throwing error: Error) {
+    nonisolated func resume(throwing error: Error) {
         lock.lock()
         let cont = continuation
         continuation = nil
@@ -95,7 +97,7 @@ private final class ContinuationGate<T>: @unchecked Sendable {
         cont?.resume(throwing: error)
     }
 
-    func cancel() {
+    nonisolated func cancel() {
         lock.lock()
         cancelledBeforeArm = true
         let cont = continuation

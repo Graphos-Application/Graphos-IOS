@@ -105,7 +105,9 @@ enum PhotoImageLoader {
         private var resourceRequestID: PHAssetResourceDataRequestID?
         private var cancelled = false
 
-        func arm(_ continuation: CheckedContinuation<UIImage?, Never>) {
+        nonisolated init() {}
+
+        nonisolated func arm(_ continuation: CheckedContinuation<UIImage?, Never>) {
             var shouldResumeNil = false
             lock.lock()
             if cancelled {
@@ -119,7 +121,7 @@ enum PhotoImageLoader {
             }
         }
 
-        func setImageRequestID(_ id: PHImageRequestID) {
+        nonisolated func setImageRequestID(_ id: PHImageRequestID) {
             var cancelNow = false
             lock.lock()
             requestID = id
@@ -130,7 +132,7 @@ enum PhotoImageLoader {
             }
         }
 
-        func setResourceRequestID(_ id: PHAssetResourceDataRequestID) {
+        nonisolated func setResourceRequestID(_ id: PHAssetResourceDataRequestID) {
             var cancelNow = false
             lock.lock()
             resourceRequestID = id
@@ -141,7 +143,7 @@ enum PhotoImageLoader {
             }
         }
 
-        func resume(returning image: UIImage?) {
+        nonisolated func resume(returning image: UIImage?) {
             lock.lock()
             let cont = continuation
             continuation = nil
@@ -149,7 +151,7 @@ enum PhotoImageLoader {
             cont?.resume(returning: image)
         }
 
-        func cancel() {
+        nonisolated func cancel() {
             lock.lock()
             cancelled = true
             let cont = continuation

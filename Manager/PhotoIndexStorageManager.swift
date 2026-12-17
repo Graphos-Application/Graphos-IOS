@@ -148,7 +148,8 @@ private actor PhotoIndexStorageActor {
 struct PhotoIndexStorageManager: Sendable {
     private let actor: PhotoIndexStorageActor
 
-    nonisolated init(modelContainer: ModelContainer = MainView.modelContainer) {
+    @MainActor
+    init(modelContainer: ModelContainer = MainView.modelContainer) {
         self.actor = PhotoIndexStorageActor(modelContainer: modelContainer)
     }
 

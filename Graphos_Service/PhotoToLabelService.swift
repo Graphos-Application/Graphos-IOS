@@ -230,15 +230,27 @@ struct PhotoToLabelService {
             legacyLabels: needsLegacyLabels ? ["시뮬레이터 미리보기"] : []
         )
         #else
-        guard let frame = try? await photo.loadPhotoFrame(maxDimension: 896) else {
+        let isScreenshot = photo.asset.mediaSubtypes.contains(.photoScreenshot)
+        let maxDim: CGFloat = isScreenshot ? 1280 : 896
+        guard let frame = try? await photo.loadPhotoFrame(maxDimension: maxDim) else {
             return nil
         }
-        return await indexLoadedFrame(frame: frame, useCoreML: useCoreML, needsLegacyLabels: needsLegacyLabels)
+        return await indexLoadedFrame(
+            frame: frame,
+            useCoreML: useCoreML,
+            needsLegacyLabels: needsLegacyLabels,
+            isScreenshot: isScreenshot
+        )
         #endif
     }
 
     /// 이미 프리페치된 Zero-Copy 프레임에 대해 Core ML(ANE) + Vision OCR 병렬 실행
-    func indexLoadedFrame(frame: LoadedPhotoFrame, useCoreML: Bool, needsLegacyLabels: Bool) async -> PhotoIndexPayload {
+    func indexLoadedFrame(
+        frame: LoadedPhotoFrame,
+        useCoreML: Bool,
+        needsLegacyLabels: Bool,
+        isScreenshot: Bool = false
+    ) async -> PhotoIndexPayload {
         #if targetEnvironment(simulator)
         return PhotoIndexPayload(
             embedding: [],
@@ -252,12 +264,20 @@ struct PhotoToLabelService {
             async let embeddingTask: [Float] = Task.detached(priority: .userInitiated) {
                 (try? GraphosCoreMLModelProvider.shared.encodeImage(frame.cgImage, orientation: frame.orientation)) ?? []
             }.value
-            async let ocrTask: String = ocrService.recognizeText(in: frame.cgImage, orientation: frame.orientation)
+            async let ocrTask: String = ocrService.recognizeText(
+                in: frame.cgImage,
+                orientation: frame.orientation,
+                isScreenshot: isScreenshot
+            )
 
             let (embedding, ocrText) = await (embeddingTask, ocrTask)
             return PhotoIndexPayload(embedding: embedding, ocrText: ocrText, legacyLabels: [])
         } else {
-            async let ocrTask: String = ocrService.recognizeText(in: frame.cgImage, orientation: frame.orientation)
+            async let ocrTask: String = ocrService.recognizeText(
+                in: frame.cgImage,
+                orientation: frame.orientation,
+                isScreenshot: isScreenshot
+            )
             async let labelsTask: [String] = {
                 guard needsLegacyLabels else { return [] }
                 return (try? await Self.classifyWithTimeout(frame: frame)) ?? []

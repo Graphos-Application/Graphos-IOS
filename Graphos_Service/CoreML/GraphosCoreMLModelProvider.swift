@@ -540,10 +540,10 @@ final class GraphosCoreMLModelProvider: @unchecked Sendable {
     /// 한국어/영어 검색 문장 -> BPE 토크나이징 -> Core ML TextEncoder -> L2 정규화 임베딩
     nonisolated func encodeText(_ query: String) throws -> [Float] {
         ensureMetadataLoaded()
-        let seqLen = self.maxSequenceLength
 
         let runInference: (MLModel, GraphosBPETokenizer) throws -> [Float] = { model, tok in
             try autoreleasepool {
+                let seqLen = tok.maxLength
                 let ids = tok.encode(query)
                 let inputArray = try MLMultiArray(shape: [1, NSNumber(value: seqLen)], dataType: .int32)
                 let stride1 = inputArray.strides[1].intValue

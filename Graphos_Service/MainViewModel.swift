@@ -32,6 +32,9 @@ class MainViewModel: ObservableObject {
     /// 제3자 감사(P0-1): @Published 제거 -> 인덱싱 중 장당 전체 SwiftUI 뷰 트리 재평가(리드로우 폭풍) 완전 제거
     private(set) var indexedRecords: [String: IndexedPhotoRecord] = [:]
     @Published var searchingPhotos: [DisplayPhoto]? = nil
+    @Published var relatedSearchPhotos: [DisplayPhoto] = []
+    @Published var activeFilterBadges: [String] = []
+    @Published var isMetadataOnlySearch: Bool = false
     @Published var lastSearchHitsById: [String: HybridPhotoSearchEngine.SearchHit] = [:]
     @Published var editingPhoto: DisplayPhoto? = nil
     @Published var photoDetailContext: PhotoDetailContext? = nil
@@ -53,13 +56,29 @@ class MainViewModel: ObservableObject {
     private var activeSearchID: UUID? = nil
     private var pauseIndexingUntil: Date = .distantPast
     private var photoIndexById: [String: Int] = [:]
+    private var cachedPhotosById: [String: DisplayPhoto] = [:]
+    private var cachedSearchCandidates: [HybridPhotoSearchEngine.SearchCandidate] = []
     private var cachedTopLibraryTags: [(tag: String, count: Int)] = []
 
     private func rebuildPhotoCaches() {
         var idxMap = Dictionary<String, Int>(minimumCapacity: displayPhotos.count)
+        var byIdMap = Dictionary<String, DisplayPhoto>(minimumCapacity: displayPhotos.count)
+        var candidates: [HybridPhotoSearchEngine.SearchCandidate] = []
+        candidates.reserveCapacity(displayPhotos.count)
         var counts: [String: Int] = [:]
         for (idx, photo) in displayPhotos.enumerated() {
             idxMap[photo.id] = idx
+            byIdMap[photo.id] = photo
+            let asset = photo.photo.asset
+            candidates.append(
+                HybridPhotoSearchEngine.SearchCandidate(
+                    id: photo.id,
+                    labels: photo.label.labels,
+                    creationDate: asset.creationDate,
+                    isScreenshot: asset.mediaSubtypes.contains(.photoScreenshot),
+                    isFavorite: asset.isFavorite
+                )
+            )
             for raw in photo.label.labels {
                 let tag = raw.trimmingCharacters(in: .whitespacesAndNewlines)
                 guard !tag.isEmpty else { continue }
@@ -67,6 +86,8 @@ class MainViewModel: ObservableObject {
             }
         }
         photoIndexById = idxMap
+        cachedPhotosById = byIdMap
+        cachedSearchCandidates = candidates
         cachedTopLibraryTags = counts
             .sorted { lhs, rhs in
                 if lhs.value != rhs.value { return lhs.value > rhs.value }
@@ -105,9 +126,18 @@ class MainViewModel: ObservableObject {
     }
 
     func openPhotoDetail(photo: DisplayPhoto) {
-        let photos = currentGridPhotos
-        guard let index = photos.firstIndex(where: { $0.id == photo.id }) else { return }
-        photoDetailContext = PhotoDetailContext(photos: photos, initialIndex: index)
+        if let exact = searchingPhotos {
+            if let index = exact.firstIndex(where: { $0.id == photo.id }) {
+                photoDetailContext = PhotoDetailContext(photos: exact, initialIndex: index)
+                return
+            }
+            if let index = relatedSearchPhotos.firstIndex(where: { $0.id == photo.id }) {
+                photoDetailContext = PhotoDetailContext(photos: relatedSearchPhotos, initialIndex: index)
+                return
+            }
+        }
+        guard let index = displayPhotos.firstIndex(where: { $0.id == photo.id }) else { return }
+        photoDetailContext = PhotoDetailContext(photos: displayPhotos, initialIndex: index)
     }
 
     func liveLabels(for photoId: String) -> [String]? {
@@ -137,6 +167,8 @@ class MainViewModel: ObservableObject {
         displayPhotos.removeAll { $0.id == id }
         rebuildPhotoCaches()
         searchingPhotos?.removeAll { $0.id == id }
+        relatedSearchPhotos.removeAll { $0.id == id }
+        lastSearchHitsById.removeValue(forKey: id)
         indexedRecords.removeValue(forKey: id)
         if let context = photoDetailContext {
             let remaining = context.photos.filter { $0.id != id }
@@ -215,7 +247,7 @@ class MainViewModel: ObservableObject {
         let coreMLActive = isCoreMLSearchActive
         let currentSignature = coreMLActive
             ? GraphosCoreMLModelProvider.shared.modelSignature
-            : "ocr_only_v1"
+            : "ocr_only_v2"
 
         // 최신 사진이 먼저 검색될 수 있도록 displayPhotos 역순(최신 -> 과거)으로 인덱싱
         let targetsToIndex: [DisplayPhoto] = displayPhotos.reversed().filter { item in
@@ -297,6 +329,7 @@ class MainViewModel: ObservableObject {
                 let id: String
                 let photo: Photo
                 let needsLegacy: Bool
+                let isScreenshot: Bool
             }
 
             // 프리페치 파이프라인: 현재 배치가 ANE/Vision에서 추론되는 동안 다음 배치의 CGImage를 백그라운드에서 미리 디코드
@@ -307,7 +340,15 @@ class MainViewModel: ObservableObject {
                 for _ in 0..<batchCount {
                     if let next = pending.popFirst() {
                         let needsLegacy = !coreMLActive && next.label.labels.isEmpty
-                        batch.append(PrefetchItem(id: next.id, photo: next.photo, needsLegacy: needsLegacy))
+                        let isScreenshot = next.photo.asset.mediaSubtypes.contains(.photoScreenshot)
+                        batch.append(
+                            PrefetchItem(
+                                id: next.id,
+                                photo: next.photo,
+                                needsLegacy: needsLegacy,
+                                isScreenshot: isScreenshot
+                            )
+                        )
                     }
                 }
                 return batch
@@ -319,7 +360,8 @@ class MainViewModel: ObservableObject {
                         for (idx, item) in batch.enumerated() {
                             group.addTask {
                                 guard !Task.isCancelled else { return (idx, nil) }
-                                let frame = try? await item.photo.loadPhotoFrame(maxDimension: 896)
+                                let maxDim: CGFloat = item.isScreenshot ? 1280 : 896
+                                let frame = try? await item.photo.loadPhotoFrame(maxDimension: maxDim)
                                 return (idx, frame)
                             }
                         }
@@ -363,7 +405,8 @@ class MainViewModel: ObservableObject {
                             let payload = await labelService.indexLoadedFrame(
                                 frame: frame,
                                 useCoreML: coreMLActive,
-                                needsLegacyLabels: item.needsLegacy
+                                needsLegacyLabels: item.needsLegacy,
+                                isScreenshot: item.isScreenshot
                             )
                             return (item.id, payload, item.needsLegacy)
                         }
@@ -458,33 +501,57 @@ class MainViewModel: ObservableObject {
         let trimmedPrompt = prompt.trimmingCharacters(in: .whitespacesAndNewlines)
 
         guard !trimmedPrompt.isEmpty else {
-            activeSearchID = nil
-            searchingPhotos = nil
-            searchUnavailableStatus = nil
+            resetSearch()
             return
         }
 
         let searchID = UUID()
         activeSearchID = searchID
-        isSearching = true
-        let pauseSeconds: TimeInterval = (isCoreMLSearchActive && GraphosCoreMLModelProvider.shared.isCompactModel) ? 0.5 : 6.0
-        pauseIndexingUntil = Date().addingTimeInterval(pauseSeconds)
         searchUnavailableStatus = nil
 
-        let photosById = Dictionary(uniqueKeysWithValues: displayPhotos.map { ($0.id, $0) })
-        let candidates = displayPhotos.map {
-            HybridPhotoSearchEngine.SearchCandidate(id: $0.id, labels: $0.label.labels)
-        }
+        let parsed = SearchQueryParser.parse(trimmedPrompt)
+        let photosById = cachedPhotosById
+        let candidates = cachedSearchCandidates
         let recordsSnapshot = indexedRecords
 
+        // 0) 0ms 메타데이터 전용 패스트패스 ("작년 여름", "어제", "스크린샷", "즐겨찾기" 등) — TextEncoder 생략!
+        if parsed.isMetadataOnly {
+            let result = HybridPhotoSearchEngine.rankTwoTier(
+                query: trimmedPrompt,
+                parsedQuery: parsed,
+                queryEmbedding: nil,
+                candidates: candidates,
+                recordsById: recordsSnapshot
+            )
+            guard !Task.isCancelled, activeSearchID == searchID else { return }
+            searchingPhotos = result.exactMatches.compactMap { photosById[$0.photoId] }
+            relatedSearchPhotos = []
+            activeFilterBadges = result.parsedQuery.filterBadges
+            isMetadataOnlySearch = true
+            lastSearchHitsById = Dictionary(uniqueKeysWithValues: result.exactMatches.map { ($0.photoId, $0) })
+            isSearching = false
+            return
+        }
+
+        isSearching = true
+        defer {
+            if activeSearchID == searchID {
+                isSearching = false
+            }
+        }
+        let pauseSeconds: TimeInterval = (isCoreMLSearchActive && GraphosCoreMLModelProvider.shared.isCompactModel) ? 0.5 : 6.0
+        pauseIndexingUntil = Date().addingTimeInterval(pauseSeconds)
+
         // 1) 커스텀 Core ML SigLIP 2 모델이 번들에 탑재된 경우:
-        //    100% 오프라인 SigLIP 2 임베딩 + 시각 문서 게이트 + Vision OCR + 수동 태그 하이브리드 검색
+        //    날짜/스크린샷/즐겨찾기 메타데이터 필터 + 정제된 순수 시맨틱 쿼리 SigLIP 2 + 2-Tier + Vision OCR + 태그
         if isCoreMLSearchActive {
-            let hits = await Task.detached(priority: .userInitiated) {
-                let queryEmbedding = try? GraphosCoreMLModelProvider.shared.encodeSearchQuery(trimmedPrompt)
+            let semanticText = parsed.semanticQuery.isEmpty ? parsed.cleanedCommand : parsed.semanticQuery
+            let result = await Task.detached(priority: .userInitiated) {
+                let queryEmbedding = try? GraphosCoreMLModelProvider.shared.encodeSearchQuery(semanticText)
                 let docPrototype = GraphosCoreMLModelProvider.shared.documentPrototypeEmbedding()
-                return HybridPhotoSearchEngine.rank(
+                return HybridPhotoSearchEngine.rankTwoTier(
                     query: trimmedPrompt,
+                    parsedQuery: parsed,
                     queryEmbedding: queryEmbedding,
                     candidates: candidates,
                     recordsById: recordsSnapshot,
@@ -494,26 +561,37 @@ class MainViewModel: ObservableObject {
 
             // Round-5 수정: 새 검색이나 취소(resetSearch)가 먼저 실행된 경우 이전 결과 덮어쓰기 차단
             guard !Task.isCancelled, activeSearchID == searchID else { return }
-            searchingPhotos = hits.compactMap { photosById[$0.photoId] }
-            lastSearchHitsById = Dictionary(uniqueKeysWithValues: hits.map { ($0.photoId, $0) })
+            searchingPhotos = result.exactMatches.compactMap { photosById[$0.photoId] }
+            relatedSearchPhotos = result.relatedMatches.compactMap { photosById[$0.photoId] }
+            activeFilterBadges = result.parsedQuery.filterBadges
+            isMetadataOnlySearch = result.isMetadataOnly
+            var hitMap = Dictionary<String, HybridPhotoSearchEngine.SearchHit>(
+                minimumCapacity: result.exactMatches.count + result.relatedMatches.count
+            )
+            for hit in result.exactMatches { hitMap[hit.photoId] = hit }
+            for hit in result.relatedMatches { hitMap[hit.photoId] = hit }
+            lastSearchHitsById = hitMap
             isSearching = false
             return
         }
 
         // 2) Core ML 모델 파일이 아직 탑재되지 않은 상태:
-        //    먼저 오프라인 OCR + 수동 태그 직접 검색을 실행하고, Apple Intelligence가 켜져 있으면
-        //    기존 NLP 라벨 검색 결과를 병합함
-        let directHits = await Task.detached(priority: .userInitiated) {
-            HybridPhotoSearchEngine.rank(
+        //    먼저 오프라인 메타데이터 + OCR + 수동 태그 직접 검색을 실행하고, Apple Intelligence가 켜져 있으면 병합
+        let directResult = await Task.detached(priority: .userInitiated) {
+            HybridPhotoSearchEngine.rankTwoTier(
                 query: trimmedPrompt,
+                parsedQuery: parsed,
                 queryEmbedding: nil,
                 candidates: candidates,
                 recordsById: recordsSnapshot
             )
         }.value
         guard !Task.isCancelled, activeSearchID == searchID else { return }
-        let directMatches = directHits.compactMap { photosById[$0.photoId] }
-        lastSearchHitsById = Dictionary(uniqueKeysWithValues: directHits.map { ($0.photoId, $0) })
+        let directMatches = directResult.exactMatches.compactMap { photosById[$0.photoId] }
+        relatedSearchPhotos = []
+        activeFilterBadges = directResult.parsedQuery.filterBadges
+        isMetadataOnlySearch = directResult.isMetadataOnly
+        lastSearchHitsById = Dictionary(uniqueKeysWithValues: directResult.exactMatches.map { ($0.photoId, $0) })
 
         let availability = appleIntelligenceManager.checkAvailability()
         guard availability == .available else {
@@ -535,7 +613,13 @@ class MainViewModel: ObservableObject {
 
         if let target = await nlpService.convertPromptToSearchTargetLabels(prompt: trimmedPrompt, availableLabels: availableLabels) {
             guard !Task.isCancelled, activeSearchID == searchID else { return }
-            for photo in filterPhotos(target: target) where seenIds.insert(photo.id).inserted {
+            let eligibleIds = Set(
+                candidates
+                    .filter { HybridPhotoSearchEngine.matchesHardMetadata($0, parsed: parsed) }
+                    .map(\.id)
+            )
+            for photo in filterPhotos(target: target)
+            where eligibleIds.contains(photo.id) && seenIds.insert(photo.id).inserted {
                 merged.append(photo)
             }
         }
@@ -548,6 +632,9 @@ class MainViewModel: ObservableObject {
     func resetSearch(){
         activeSearchID = nil
         searchingPhotos = nil
+        relatedSearchPhotos = []
+        activeFilterBadges = []
+        isMetadataOnlySearch = false
         lastSearchHitsById = [:]
         searchUnavailableStatus = nil
         isSearching = false
@@ -593,6 +680,12 @@ class MainViewModel: ObservableObject {
             updatedPhoto.label.labels = labels
             currentSearch[searchIndex] = updatedPhoto
             searchingPhotos = currentSearch
+        }
+
+        if let relIndex = relatedSearchPhotos.firstIndex(where: { $0.id == id }) {
+            var updatedPhoto = relatedSearchPhotos[relIndex]
+            updatedPhoto.label.labels = labels
+            relatedSearchPhotos[relIndex] = updatedPhoto
         }
 
         if editingPhoto?.id == id {

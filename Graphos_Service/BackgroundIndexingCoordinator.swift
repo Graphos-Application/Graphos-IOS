@@ -114,7 +114,7 @@ final class BackgroundIndexingCoordinator {
             let coreMLActive = GraphosCoreMLModelProvider.shared.isAvailable
             let currentSignature = coreMLActive
                 ? GraphosCoreMLModelProvider.shared.modelSignature
-                : "ocr_only_v1"
+                : "ocr_only_v2"
 
             let existingRecords = Dictionary(
                 uniqueKeysWithValues: await indexStorage.loadAllRecords().map { ($0.id, $0) }

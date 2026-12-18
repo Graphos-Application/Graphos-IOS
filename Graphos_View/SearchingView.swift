@@ -13,6 +13,7 @@ struct SearchingView: View {
     @State private var searchTask: Task<Void, Never>? = nil
     @State private var activeQuery: String = ""
     @State private var showScoreBadges: Bool = true
+    @State private var showRelatedPhotos: Bool = false
 
     // IdleView와 동일한 1.5pt 정사각 3열 간격으로 통일
     private let gridSpacing: CGFloat = 1.5
@@ -75,6 +76,7 @@ struct SearchingView: View {
                         searchTask = nil
                         searchQuery = ""
                         activeQuery = ""
+                        showRelatedPhotos = false
                         mainViewModel.resetSearch()
                     } label: {
                         Image(systemName: "xmark.circle.fill")
@@ -95,6 +97,7 @@ struct SearchingView: View {
                     isSearching = false
                     searchQuery = ""
                     activeQuery = ""
+                    showRelatedPhotos = false
                     isTextFieldFocused = false
                     mainViewModel.resetSearch()
                 }
@@ -113,6 +116,7 @@ struct SearchingView: View {
         guard !trimmed.isEmpty else { return }
         searchTask?.cancel()
         activeQuery = trimmed
+        showRelatedPhotos = false
         isTextFieldFocused = false
         searchTask = Task {
             await mainViewModel.searchPhotos(prompt: trimmed)
@@ -135,7 +139,29 @@ struct SearchingView: View {
             }
             Spacer()
         } else if let results = mainViewModel.searchingPhotos {
-            if results.isEmpty {
+            let related = mainViewModel.relatedSearchPhotos
+            if !mainViewModel.activeFilterBadges.isEmpty {
+                ScrollView(.horizontal, showsIndicators: false) {
+                    HStack(spacing: 6) {
+                        ForEach(mainViewModel.activeFilterBadges, id: \.self) { badge in
+                            HStack(spacing: 4) {
+                                Image(systemName: filterBadgeIcon(badge))
+                                    .font(.system(size: 11, weight: .semibold))
+                                Text(badge)
+                                    .font(.caption.weight(.semibold))
+                            }
+                            .foregroundColor(.accentColor)
+                            .padding(.horizontal, 10)
+                            .padding(.vertical, 5)
+                            .background(Color.accentColor.opacity(0.12), in: Capsule())
+                        }
+                    }
+                    .padding(.horizontal, 16)
+                    .padding(.top, 10)
+                    .padding(.bottom, 4)
+                }
+            }
+            if results.isEmpty && related.isEmpty {
                 Spacer()
                 if let status = mainViewModel.searchUnavailableStatus {
                     VStack(spacing: 12) {
@@ -170,9 +196,9 @@ struct SearchingView: View {
                         "검색 결과가 없습니다",
                         systemImage: "photo.on.rectangle.angled",
                         description: Text(
-                            mainViewModel.remainingToIndexCount > 0
+                            (!mainViewModel.isMetadataOnlySearch && mainViewModel.remainingToIndexCount > 0)
                                 ? "아직 \(mainViewModel.remainingToIndexCount.formatted())장이 백그라운드에서 인덱싱 중이에요. 인덱싱이 완료된 사진만 검색되므로 잠시 후 다시 시도해 보세요."
-                                : "다른 단어나 분위기로 검색해 보세요."
+                                : "다른 단어나 날짜·분위기로 검색해 보세요."
                         )
                     )
                 }
@@ -181,46 +207,86 @@ struct SearchingView: View {
                 GeometryReader { geometry in
                     let totalSpacing = gridSpacing * CGFloat(columnCount - 1)
                     let cellSide = max(1, (geometry.size.width - totalSpacing) / CGFloat(columnCount))
+                    let autoExpandRelated = results.isEmpty && !related.isEmpty
 
                     ScrollView {
-                        HStack {
-                            Text(activeQuery.isEmpty
-                                 ? "검색 결과 \(results.count.formatted())장"
-                                 : "‘\(activeQuery)’ 검색 결과 \(results.count.formatted())장")
-                                .font(.subheadline.weight(.semibold))
-                                .foregroundColor(.secondary)
-                                .lineLimit(1)
-                            Spacer()
-                            Button {
-                                showScoreBadges.toggle()
-                            } label: {
-                                Text(showScoreBadges ? "점수 숨기기" : "점수 보기")
-                                    .font(.caption.weight(.medium))
-                                    .foregroundColor(.accentColor)
+                        if !results.isEmpty {
+                            HStack {
+                                Text(activeQuery.isEmpty
+                                     ? "검색 결과 \(results.count.formatted())장"
+                                     : "‘\(activeQuery)’ 검색 결과 \(results.count.formatted())장")
+                                    .font(.subheadline.weight(.semibold))
+                                    .foregroundColor(.secondary)
+                                    .lineLimit(1)
+                                Spacer()
+                                if !mainViewModel.isMetadataOnlySearch {
+                                    Button {
+                                        showScoreBadges.toggle()
+                                    } label: {
+                                        Text(showScoreBadges ? "점수 숨기기" : "점수 보기")
+                                            .font(.caption.weight(.medium))
+                                            .foregroundColor(.accentColor)
+                                    }
+                                }
                             }
-                        }
-                        .padding(.horizontal, 16)
-                        .padding(.vertical, 10)
+                            .padding(.horizontal, 16)
+                            .padding(.vertical, 10)
 
-                        LazyVGrid(columns: columns, spacing: gridSpacing) {
-                            ForEach(results) { photo in
-                                ZStack(alignment: .topLeading) {
-                                    PhotoGridCell(
-                                        photo: photo,
-                                        size: cellSide,
-                                        onOpen: { mainViewModel.openPhotoDetail(photo: photo) },
-                                        onEditTags: { mainViewModel.editingPhoto = photo },
-                                        onDeleted: { Task { await mainViewModel.removePhoto(id: photo.id) } }
-                                    )
-                                    if showScoreBadges, let hit = mainViewModel.lastSearchHitsById[photo.id] {
-                                        searchHitBadge(hit)
-                                            .padding(4)
-                                            .allowsHitTesting(false)
+                            photoResultGrid(photos: results, cellSide: cellSide, showBadges: showScoreBadges && !mainViewModel.isMetadataOnlySearch)
+                        }
+
+                        if !related.isEmpty {
+                            if autoExpandRelated {
+                                HStack {
+                                    Text("비슷한 관련 사진 \(related.count.formatted())장")
+                                        .font(.subheadline.weight(.semibold))
+                                        .foregroundColor(.secondary)
+                                        .lineLimit(1)
+                                    Spacer()
+                                    Button {
+                                        showScoreBadges.toggle()
+                                    } label: {
+                                        Text(showScoreBadges ? "점수 숨기기" : "점수 보기")
+                                            .font(.caption.weight(.medium))
+                                            .foregroundColor(.accentColor)
+                                    }
+                                }
+                                .padding(.horizontal, 16)
+                                .padding(.vertical, 10)
+
+                                photoResultGrid(photos: related, cellSide: cellSide, showBadges: showScoreBadges)
+                            } else {
+                                VStack(spacing: 10) {
+                                    Button {
+                                        withAnimation(.easeInOut(duration: 0.2)) {
+                                            showRelatedPhotos.toggle()
+                                        }
+                                    } label: {
+                                        HStack(spacing: 6) {
+                                            Image(systemName: showRelatedPhotos ? "chevron.up" : "plus.circle.fill")
+                                                .font(.subheadline.weight(.semibold))
+                                            Text(showRelatedPhotos
+                                                 ? "관련 사진 접기"
+                                                 : "관련 사진 \(related.count.formatted())장 더보기")
+                                                .font(.subheadline.weight(.semibold))
+                                        }
+                                        .foregroundColor(.accentColor)
+                                        .frame(maxWidth: .infinity)
+                                        .padding(.vertical, 11)
+                                        .background(Color(.secondarySystemBackground), in: RoundedRectangle(cornerRadius: 12, style: .continuous))
+                                    }
+                                    .padding(.horizontal, 16)
+                                    .padding(.top, 14)
+
+                                    if showRelatedPhotos {
+                                        photoResultGrid(photos: related, cellSide: cellSide, showBadges: showScoreBadges)
                                     }
                                 }
                             }
                         }
-                        .padding(.bottom, geometry.safeAreaInsets.bottom + 12)
+
+                        Spacer()
+                            .frame(height: geometry.safeAreaInsets.bottom + 12)
                     }
                     .scrollDismissesKeyboard(.interactively)
                 }
@@ -229,6 +295,34 @@ struct SearchingView: View {
         } else {
             discoveryHome
         }
+    }
+
+    @ViewBuilder
+    private func photoResultGrid(photos: [DisplayPhoto], cellSide: CGFloat, showBadges: Bool) -> some View {
+        LazyVGrid(columns: columns, spacing: gridSpacing) {
+            ForEach(photos) { photo in
+                ZStack(alignment: .topLeading) {
+                    PhotoGridCell(
+                        photo: photo,
+                        size: cellSide,
+                        onOpen: { mainViewModel.openPhotoDetail(photo: photo) },
+                        onEditTags: { mainViewModel.editingPhoto = photo },
+                        onDeleted: { Task { await mainViewModel.removePhoto(id: photo.id) } }
+                    )
+                    if showBadges, let hit = mainViewModel.lastSearchHitsById[photo.id] {
+                        searchHitBadge(hit)
+                            .padding(4)
+                            .allowsHitTesting(false)
+                    }
+                }
+            }
+        }
+    }
+
+    private func filterBadgeIcon(_ badge: String) -> String {
+        if badge == "스크린샷" { return "iphone" }
+        if badge == "즐겨찾기" { return "heart.fill" }
+        return "calendar"
     }
 
     private func searchHitBadge(_ hit: HybridPhotoSearchEngine.SearchHit) -> some View {

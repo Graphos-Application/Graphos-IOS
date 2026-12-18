@@ -104,6 +104,7 @@ struct PhotoOCRService {
     nonisolated func recognizeText(
         in cgImage: CGImage,
         orientation: CGImagePropertyOrientation = .up,
+        isScreenshot: Bool = false,
         timeoutSeconds: Double = 3.5
     ) async -> String {
         #if targetEnvironment(simulator)
@@ -123,7 +124,12 @@ struct PhotoOCRService {
                 Self.visionQueue.addOperation {
                     guard !gate.isFinished else { return }
                     autoreleasepool {
-                        let result = Self.performTwoStageOCRSync(cgImage: cgImage, orientation: orientation, gate: gate)
+                        let result = Self.performTwoStageOCRSync(
+                            cgImage: cgImage,
+                            orientation: orientation,
+                            isScreenshot: isScreenshot,
+                            gate: gate
+                        )
                         gate.finish(returning: result)
                     }
                 }
@@ -137,29 +143,33 @@ struct PhotoOCRService {
     private nonisolated static func performTwoStageOCRSync(
         cgImage: CGImage,
         orientation: CGImagePropertyOrientation,
+        isScreenshot: Bool,
         gate: OCRContinuationGate
     ) -> String {
         guard !gate.isFinished else { return "" }
         let handler = VNImageRequestHandler(cgImage: cgImage, orientation: orientation, options: [:])
 
-        // 1단계: 언어 무관 기하학적 텍스트 박스 탐지 (~10~15ms, 순수 한글/손글씨/간판 모두 탐지)
-        let detectReq = VNDetectTextRectanglesRequest()
-        detectReq.reportCharacterBoxes = false
-        gate.setActiveRequest(detectReq)
-
         do {
-            try handler.perform([detectReq])
-            guard !gate.isFinished, let boxes = detectReq.results, !boxes.isEmpty else {
-                gate.setActiveRequest(nil)
-                return ""
+            // Round-7 P0 Blind Spot #4 해결:
+            // 스크린샷은 다크모드/작은 UI 글씨가 많아 1단계 기하 박스 탐지(VNDetectTextRectanglesRequest)를 생략하고
+            // 곧바로 .accurate(minimumTextHeight=0.010) 정밀 OCR을 실행해 한글/영문 손실을 방지.
+            if !isScreenshot {
+                let detectReq = VNDetectTextRectanglesRequest()
+                detectReq.reportCharacterBoxes = false
+                gate.setActiveRequest(detectReq)
+                try handler.perform([detectReq])
+                guard !gate.isFinished, let boxes = detectReq.results, !boxes.isEmpty else {
+                    gate.setActiveRequest(nil)
+                    return ""
+                }
             }
 
-            // 2단계: 텍스트 영역이 있는 사진만 고정밀(.accurate) 한국어/영어 OCR 실행
+            // 2단계: 고정밀(.accurate) 한국어/영어 OCR 실행 (전역 confidence>=0.35 완화, 오탐은 IDF+불용어로 차단)
             let accReq = VNRecognizeTextRequest()
             accReq.recognitionLevel = .accurate
             accReq.recognitionLanguages = ["ko-KR", "en-US"]
             accReq.usesLanguageCorrection = true
-            accReq.minimumTextHeight = 0.015
+            accReq.minimumTextHeight = isScreenshot ? 0.010 : 0.015
             gate.setActiveRequest(accReq)
 
             try handler.perform([accReq])
@@ -169,7 +179,7 @@ struct PhotoOCRService {
             let lines = (accReq.results ?? [])
                 .compactMap { observation -> String? in
                     guard let best = observation.topCandidates(1).first,
-                          best.confidence >= 0.50 else {
+                          best.confidence >= 0.35 else {
                         return nil
                     }
                     let cleaned = best.string.trimmingCharacters(in: .whitespacesAndNewlines)

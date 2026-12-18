@@ -199,8 +199,15 @@ class ImageEncoderWrapper(nn.Module):
             start_layer = detect_outlier_start_layer(self.vision_model, probe_img, threshold=180.0)
             if start_layer is not None:
                 n_res = rescale_vision_residual_stream(self.vision_model, start_layer=start_layer, scale=16.0)
+        # Round-7 P0-1 fix: Apply SafeFP16LayerNorm(scale=16.0) to post_layernorm ONLY when residual rescaling
+        # was NOT applied (n_res == 0, e.g. Base-384 where post_layernorm reaches |x|=707.9)!
+        # Stacking both would divide by 16*16=256 (var 1/65536) and trigger ANE FP16 subnormal flush-to-zero!
+        n_post_ln = 0
+        if n_res == 0 and hasattr(inner, "post_layernorm") and isinstance(inner.post_layernorm, nn.LayerNorm):
+            inner.post_layernorm = SafeFP16LayerNorm(inner.post_layernorm, scale=16.0)
+            n_post_ln = 1
         print(
-            f"   Vision ANE FP16 prep: {n_gelu} SafeFP16GELUTanh"
+            f"   Vision ANE FP16 prep: {n_gelu} SafeFP16GELUTanh + {n_post_ln} SafeFP16PostLN(16x)"
             + (f" + Residual Rescale(1/16 from L{start_layer}, {n_res} layers)" if n_res > 0 else " (no >180 residual outlier)")
         )
 
@@ -426,17 +433,22 @@ def main():
     if args.part in ("all", "text"):
         print(f"\n[2/3] Loading & tracing GraphosTextEncoder (seq_len={max_len}, dim={emb_dim}) ...")
         text_model = load_submodel_cpu(SiglipTextModel, model_dir)
-        txt_wrapper = TextEncoderWrapper(text_model, use_safe_fp16_ln=(emb_dim >= 1024)).eval()
         # Use realistic non-EOS token IDs (within pruned vocab) instead of all-1 <eos> so FP16 verification is authentic
         vocab_sz = int(getattr(cfg.text_config, "vocab_size", 32000))
         probe_toks = [min(123, vocab_sz - 1), min(456, vocab_sz - 1), min(789, vocab_sz - 1), min(2048, vocab_sz - 1), 1]
         dummy_ids = torch.tensor([probe_toks + [0] * (max_len - len(probe_toks))], dtype=torch.int32)
+        # Round-7 P1-5 fix: Measure true unmodified PyTorch FP32 reference BEFORE wrapping SafeFP16LayerNorm!
         with torch.no_grad():
-            pt_txt_out = txt_wrapper(dummy_ids).numpy()
+            pt_txt_out = F.normalize(text_model(input_ids=dummy_ids).pooler_output, dim=-1).numpy()
+        # Round-7 real-image audit: Base-384 Text LN reaches |x|=402.6, Large-256 reaches |x|=560.3 (>255.9 FP16 limit) -> apply SafeFP16LayerNorm to ALL backbones!
+        txt_wrapper = TextEncoderWrapper(text_model, use_safe_fp16_ln=True).eval()
+        with torch.no_grad():
+            wrapped_txt = txt_wrapper(dummy_ids).numpy()
+            fp32_txt_wrap_cos = float(np.sum(pt_txt_out * wrapped_txt) / (np.linalg.norm(pt_txt_out) * np.linalg.norm(wrapped_txt)))
             traced_txt = torch.jit.trace(txt_wrapper, dummy_ids)
         del txt_wrapper, text_model
         gc.collect()
-        print(f"   Text trace OK | output shape={pt_txt_out.shape}")
+        print(f"   Text trace OK | output shape={pt_txt_out.shape} | FP32 wrap parity={fp32_txt_wrap_cos:.6f}")
 
         if not args.trace_only:
             import coremltools as ct

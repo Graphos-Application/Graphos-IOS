@@ -184,7 +184,13 @@ def detect_outlier_start_layer(vision_model: nn.Module, probe_img: torch.Tensor,
 
 
 class ImageEncoderWrapper(nn.Module):
-    def __init__(self, vision_model, enable_residual_rescale: bool = False, probe_img: torch.Tensor | None = None):
+    def __init__(
+        self,
+        vision_model,
+        enable_residual_rescale: bool = False,
+        use_safe_fp16_ln_all: bool = False,
+        probe_img: torch.Tensor | None = None,
+    ):
         super().__init__()
         self.vision_model = vision_model
         inner = getattr(vision_model, "vision_model", vision_model)
@@ -195,20 +201,23 @@ class ImageEncoderWrapper(nn.Module):
         n_gelu = patch_safe_fp16_gelu(self.vision_model)
         n_res = 0
         start_layer = None
-        if enable_residual_rescale and probe_img is not None:
+        if enable_residual_rescale and (not use_safe_fp16_ln_all) and probe_img is not None:
             start_layer = detect_outlier_start_layer(self.vision_model, probe_img, threshold=180.0)
             if start_layer is not None:
                 n_res = rescale_vision_residual_stream(self.vision_model, start_layer=start_layer, scale=16.0)
-        # Round-7 P0-1 fix: Apply SafeFP16LayerNorm(scale=16.0) to post_layernorm ONLY when residual rescaling
-        # was NOT applied (n_res == 0, e.g. Base-384 where post_layernorm reaches |x|=707.9)!
-        # Stacking both would divide by 16*16=256 (var 1/65536) and trigger ANE FP16 subnormal flush-to-zero!
         n_post_ln = 0
-        if n_res == 0 and hasattr(inner, "post_layernorm") and isinstance(inner.post_layernorm, nn.LayerNorm):
+        if use_safe_fp16_ln_all:
+            # For int8_block quantization on Large-256/384: avoid shrinking fc2/out_proj weights by 1/16
+            # (which pushes per-block int8 scale factors into FP16 subnormals and drops cos 0.992 -> 0.931!).
+            # Scale-invariant SafeFP16LayerNorm(8x) preserves full weight dynamic range + prevents LN variance overflow!
+            n_post_ln = patch_safe_fp16_layernorm(self.vision_model, scale=8.0)
+        elif n_res == 0 and hasattr(inner, "post_layernorm") and isinstance(inner.post_layernorm, nn.LayerNorm):
+            # Round-7 P0-1 fix: Apply SafeFP16LayerNorm(scale=16.0) to post_layernorm ONLY when n_res == 0
             inner.post_layernorm = SafeFP16LayerNorm(inner.post_layernorm, scale=16.0)
             n_post_ln = 1
         print(
-            f"   Vision ANE FP16 prep: {n_gelu} SafeFP16GELUTanh + {n_post_ln} SafeFP16PostLN(16x)"
-            + (f" + Residual Rescale(1/16 from L{start_layer}, {n_res} layers)" if n_res > 0 else " (no >180 residual outlier)")
+            f"   Vision ANE FP16 prep: {n_gelu} SafeFP16GELUTanh + {n_post_ln} SafeFP16LN"
+            + (f" + Residual Rescale(1/16 from L{start_layer}, {n_res} layers)" if n_res > 0 else " (full weight range preserved)")
         )
 
     def forward(self, pixel_values: torch.Tensor) -> torch.Tensor:
@@ -387,8 +396,15 @@ def main():
         # Measure true unmodified PyTorch FP32 reference output BEFORE in-place ANE rescaling!
         with torch.no_grad():
             pt_img_out = F.normalize(vision_model(pixel_values=dummy_img).pooler_output, dim=-1).numpy()
-        # Gate residual rescaling strictly on deep models (emb_dim >= 1024) + dynamic outlier detection so Base-384 (12L, 768d) is untouched!
-        img_wrapper = ImageEncoderWrapper(vision_model, enable_residual_rescale=(emb_dim >= 1024), probe_img=dummy_img).eval()
+        # For int8_block on Large (1024d): use SafeFP16LayerNorm(8x) instead of 1/16 weight shrinkage
+        # so block-32 quantization scale factors stay well above FP16 subnormal floor!
+        use_ln_all_for_int8 = (args.quantize in ("int8_block", "int8") and emb_dim == 1024)
+        img_wrapper = ImageEncoderWrapper(
+            vision_model,
+            enable_residual_rescale=(emb_dim >= 1024),
+            use_safe_fp16_ln_all=use_ln_all_for_int8,
+            probe_img=dummy_img,
+        ).eval()
         with torch.no_grad():
             wrapped_out = img_wrapper(dummy_img).numpy()
             fp32_wrap_cos = float(np.sum(pt_img_out * wrapped_out) / (np.linalg.norm(pt_img_out) * np.linalg.norm(wrapped_out)))
@@ -464,7 +480,7 @@ def main():
             )
             del traced_txt
             gc.collect()
-            txt_q_mode = "int8" if args.quantize == "mixed" else args.quantize
+            txt_q_mode = "int8_block" if args.quantize == "mixed" else args.quantize
             if txt_q_mode != "fp16":
                 ml_txt = quantize_mlmodel(ml_txt, txt_q_mode)
             txt_out_path = out_dir / "GraphosTextEncoder.mlpackage"

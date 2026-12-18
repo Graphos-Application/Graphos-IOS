@@ -63,6 +63,7 @@ struct ZoomableImageView: UIViewRepresentable {
     }
 
     func updateUIView(_ scrollView: UIScrollView, context: Context) {
+        context.coordinator.isZoomedIn = $isZoomedIn
         context.coordinator.onSingleTap = onSingleTap
         if context.coordinator.imageView?.image !== image {
             context.coordinator.imageView?.image = image
@@ -70,7 +71,9 @@ struct ZoomableImageView: UIViewRepresentable {
         if context.coordinator.lastResetToken != resetZoomToken {
             context.coordinator.lastResetToken = resetZoomToken
             if scrollView.zoomScale != scrollView.minimumZoomScale {
+                context.coordinator.isResettingZoom = true
                 scrollView.setZoomScale(scrollView.minimumZoomScale, animated: false)
+                context.coordinator.isResettingZoom = false
             }
         }
     }
@@ -81,9 +84,10 @@ struct ZoomableImageView: UIViewRepresentable {
 
     final class Coordinator: NSObject, UIScrollViewDelegate {
         weak var imageView: UIImageView?
-        private let isZoomedIn: Binding<Bool>
+        var isZoomedIn: Binding<Bool>
         var onSingleTap: () -> Void
         var lastResetToken: Int = 0
+        var isResettingZoom = false
 
         init(isZoomedIn: Binding<Bool>, onSingleTap: @escaping () -> Void) {
             self.isZoomedIn = isZoomedIn
@@ -95,6 +99,8 @@ struct ZoomableImageView: UIViewRepresentable {
         }
 
         func scrollViewDidZoom(_ scrollView: UIScrollView) {
+            // Round-5 수정: updateUIView의 프로그래밍 리셋 중 동기 @Binding 변이("Modifying state during view update") 차단
+            guard !isResettingZoom else { return }
             let zoomedIn = scrollView.zoomScale > scrollView.minimumZoomScale + 0.01
             if isZoomedIn.wrappedValue != zoomedIn {
                 isZoomedIn.wrappedValue = zoomedIn

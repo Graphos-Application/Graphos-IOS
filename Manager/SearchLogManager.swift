@@ -11,7 +11,7 @@ import SwiftData
 
 @MainActor
 struct SearchLogManager {
-    private let modelContext: ModelContext = ModelContext(MainView.modelContainer)
+    private var modelContext: ModelContext { MainView.modelContainer.mainContext }
 
     // autosaveEnabled가 켜져 있어도 언제 저장될지 보장되지 않아서, insert만 해두면 저장 전에
     // 앱이 종료됐을 때 기록이 유실됨 - 검색은 빈도가 낮으니 기록할 때마다 바로 save()함

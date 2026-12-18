@@ -32,6 +32,7 @@ on:
           - v6_student_base384
           - v6_student_base256
           - v6_student_large256
+          - v6_student_large384
       quantize:
         description: "Core ML weight quantization"
         required: false

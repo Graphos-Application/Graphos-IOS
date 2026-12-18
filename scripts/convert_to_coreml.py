@@ -151,7 +151,13 @@ def rescale_vision_residual_stream(vision_model: nn.Module, start_layer: int = 9
     return len(layers) - start_layer
 
 
-def detect_outlier_start_layer(vision_model: nn.Module, probe_img: torch.Tensor, threshold: float = 100.0) -> int | None:
+def detect_outlier_start_layer(vision_model: nn.Module, probe_img: torch.Tensor, threshold: float = 180.0) -> int | None:
+    """Finds the FIRST Transformer layer whose INPUT (previous layer's output) exceeds threshold.
+    Because rescale_vision_residual_stream(start_layer) places ResidualScaleExitWrapper at the exit
+    of layers[start_layer - 1] and divides layers[start_layer .. N-1] projections by scale,
+    when layers[idx] outputs |x| >= threshold, the first LayerNorm exposed to overflow is
+    layers[idx + 1].layer_norm1 -> MUST return idx + 1 (not idx, which previously shrank the
+    pre-outlier layer and caused 256x variance underflow inside SO400M's L9 gate!)."""
     inner = getattr(vision_model, "vision_model", vision_model)
     layers = getattr(getattr(inner, "encoder", None), "layers", None)
     if layers is None or len(layers) < 20:
@@ -171,8 +177,9 @@ def detect_outlier_start_layer(vision_model: nn.Module, probe_img: torch.Tensor,
     for h in handles:
         h.remove()
     for idx, pk in sorted(peaks):
-        if pk >= threshold and idx >= 1:
-            return idx
+        if pk >= threshold and (idx + 1) < len(layers):
+            print(f"   Outlier detected at L{idx} output (max|x|={pk:.1f} >= {threshold:.0f}) -> rescaling from L{idx + 1}")
+            return idx + 1
     return None
 
 
@@ -189,12 +196,12 @@ class ImageEncoderWrapper(nn.Module):
         n_res = 0
         start_layer = None
         if enable_residual_rescale and probe_img is not None:
-            start_layer = detect_outlier_start_layer(self.vision_model, probe_img, threshold=100.0)
+            start_layer = detect_outlier_start_layer(self.vision_model, probe_img, threshold=180.0)
             if start_layer is not None:
                 n_res = rescale_vision_residual_stream(self.vision_model, start_layer=start_layer, scale=16.0)
         print(
             f"   Vision ANE FP16 prep: {n_gelu} SafeFP16GELUTanh"
-            + (f" + Residual Rescale(1/16 from L{start_layer}, {n_res} layers)" if n_res > 0 else " (no >100 residual outlier)")
+            + (f" + Residual Rescale(1/16 from L{start_layer}, {n_res} layers)" if n_res > 0 else " (no >180 residual outlier)")
         )
 
     def forward(self, pixel_values: torch.Tensor) -> torch.Tensor:
@@ -370,14 +377,18 @@ def main():
         print(f"\n[1/3] Loading & tracing GraphosImageEncoder ({img_sz}x{img_sz}, dim={emb_dim}) ...")
         vision_model = load_submodel_cpu(SiglipVisionModel, model_dir)
         dummy_img = make_realistic_probe_image(img_sz)
+        # Measure true unmodified PyTorch FP32 reference output BEFORE in-place ANE rescaling!
+        with torch.no_grad():
+            pt_img_out = F.normalize(vision_model(pixel_values=dummy_img).pooler_output, dim=-1).numpy()
         # Gate residual rescaling strictly on deep models (emb_dim >= 1024) + dynamic outlier detection so Base-384 (12L, 768d) is untouched!
         img_wrapper = ImageEncoderWrapper(vision_model, enable_residual_rescale=(emb_dim >= 1024), probe_img=dummy_img).eval()
         with torch.no_grad():
-            pt_img_out = img_wrapper(dummy_img).numpy()
+            wrapped_out = img_wrapper(dummy_img).numpy()
+            fp32_wrap_cos = float(np.sum(pt_img_out * wrapped_out) / (np.linalg.norm(pt_img_out) * np.linalg.norm(wrapped_out)))
             traced_img = torch.jit.trace(img_wrapper, dummy_img)
         del img_wrapper, vision_model
         gc.collect()
-        print(f"   Image trace OK | output shape={pt_img_out.shape}")
+        print(f"   Image trace OK | output shape={pt_img_out.shape} | FP32 wrap parity={fp32_wrap_cos:.6f}")
 
         if not args.trace_only:
             import coremltools as ct

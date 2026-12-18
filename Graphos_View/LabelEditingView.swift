@@ -58,6 +58,7 @@ struct LabelEditingView: View {
 
     @State private var newLabelText: String = ""
     @State private var workingLabels: [String] = []
+    @State private var cachedLibraryTags: [String] = []
 
     private static let dateFormatter: DateFormatter = {
         let df = DateFormatter()
@@ -70,11 +71,9 @@ struct LabelEditingView: View {
         photoOverride ?? mainViewModel.editingPhoto
     }
 
-    private var quickSuggestions: [String] {
+    private func filteredQuickSuggestions() -> [String] {
         let existing = Set(workingLabels.map { $0.lowercased() })
-        return mainViewModel.topLibraryTags(limit: 12)
-            .map(\.tag)
-            .filter { !existing.contains($0.lowercased()) }
+        return cachedLibraryTags.filter { !existing.contains($0.lowercased()) }
     }
 
     var body: some View {
@@ -90,7 +89,7 @@ struct LabelEditingView: View {
                             if let editingPhoto = targetPhoto {
                                 PhotoThumbnailView(
                                     photo: editingPhoto.photo,
-                                    targetSize: CGSize(width: 800, height: 800),
+                                    targetSize: CGSize(width: 360, height: 220),
                                     contentMode: .fit
                                 )
                             } else {
@@ -201,15 +200,16 @@ struct LabelEditingView: View {
                     .frame(maxWidth: .infinity, alignment: .leading)
                     .padding(.horizontal, 16)
 
-                    // 4. 보관함에서 자주 쓰인 태그 1탭 추가
-                    if !quickSuggestions.isEmpty {
+                    // 4. 보관함에서 자주 쓰인 태그 1탭 추가 (캐싱된 상위 태그 1회 필터링)
+                    let suggestions = filteredQuickSuggestions()
+                    if !suggestions.isEmpty {
                         VStack(alignment: .leading, spacing: 10) {
                             Text("보관함 자주 쓰는 태그")
                                 .font(.subheadline.weight(.semibold))
                                 .foregroundColor(.secondary)
 
                             TagFlowLayout(spacing: 8) {
-                                ForEach(quickSuggestions, id: \.self) { suggestion in
+                                ForEach(suggestions, id: \.self) { suggestion in
                                     Button {
                                         appendUniqueLabel(suggestion)
                                     } label: {
@@ -261,6 +261,7 @@ struct LabelEditingView: View {
             }
         }
         .onAppear {
+            cachedLibraryTags = mainViewModel.topLibraryTags(limit: 12).map(\.tag)
             if let photo = targetPhoto {
                 workingLabels = mainViewModel.liveLabels(for: photo.id) ?? photo.label.labels
             }

@@ -250,7 +250,8 @@ struct LoadingView: View {
     private func startPhotoProcessingFlow() async {
         loadingStatus = .loadingPictures
         let needsIndexing = await mainViewModel.prepareLibraryAndStartIndexing()
-        if needsIndexing {
+        // Round-5 수정: 소량 사진 인덱싱이 직전에 먼저 끝난 경우 .labeling 100% 정지 레이스 방지
+        if needsIndexing && !mainViewModel.isIndexingComplete {
             loadingStatus = .labeling
         } else {
             mainViewModel.appStatus = .idle

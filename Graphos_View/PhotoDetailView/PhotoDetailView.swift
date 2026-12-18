@@ -22,7 +22,9 @@ struct PhotoDetailView: View {
     @State private var isZoomedIn = false
     @State private var showChrome = true
     @State private var detailEditingPhoto: DisplayPhoto? = nil
+    @State private var pendingEditPhoto: DisplayPhoto? = nil
     @State private var showPhotoInfo = false
+    @State private var scrolledIndex: Int? = nil
 
     private static let dateFormatter: DateFormatter = {
         let df = DateFormatter()
@@ -80,22 +82,30 @@ struct PhotoDetailView: View {
                 .ignoresSafeArea()
                 .animation(.easeInOut(duration: 0.2), value: showChrome)
 
-            TabView(selection: $currentIndex) {
-                ForEach(photos.indices, id: \.self) { index in
-                    PhotoDetailPageView(
-                        photo: photos[index].photo,
-                        isZoomedIn: $isZoomedIn,
-                        resetZoomToken: currentIndex,
-                        onSingleTap: {
-                            withAnimation(.easeInOut(duration: 0.2)) {
-                                showChrome.toggle()
+            // Round-5 최적화: TabView(.page)의 O(N) 실체화/재평가 대신 LazyHStack + paging ScrollView로 O(1) 메모리 유지
+            ScrollView(.horizontal, showsIndicators: false) {
+                LazyHStack(spacing: 0) {
+                    ForEach(photos.indices, id: \.self) { index in
+                        PhotoDetailPageView(
+                            photo: photos[index].photo,
+                            isNearby: abs(index - currentIndex) <= 1,
+                            isZoomedIn: $isZoomedIn,
+                            resetZoomToken: currentIndex,
+                            onSingleTap: {
+                                withAnimation(.easeInOut(duration: 0.2)) {
+                                    showChrome.toggle()
+                                }
                             }
-                        }
-                    )
-                    .tag(index)
+                        )
+                        .containerRelativeFrame([.horizontal, .vertical])
+                        .id(index)
+                    }
                 }
+                .scrollTargetLayout()
             }
-            .tabViewStyle(.page(indexDisplayMode: .never))
+            .scrollTargetBehavior(.paging)
+            .scrollPosition(id: $scrolledIndex)
+            .scrollDisabled(isZoomedIn)
             .offset(y: max(dragOffset, 0))
             .scaleEffect(1 - dismissProgress * 0.14)
             .simultaneousGesture(dismissGesture)
@@ -111,8 +121,25 @@ struct PhotoDetailView: View {
             }
         }
         .statusBarHidden(!showChrome || isDragging)
-        .onChange(of: currentIndex) {
+        .onAppear {
+            scrolledIndex = currentIndex
+        }
+        .onChange(of: scrolledIndex) { _, newValue in
+            if let newValue, newValue != currentIndex {
+                currentIndex = newValue
+            }
+        }
+        .onChange(of: currentIndex) { _, newValue in
             isZoomedIn = false
+            if scrolledIndex != newValue {
+                scrolledIndex = newValue
+            }
+        }
+        .onChange(of: isZoomedIn) { _, zoomed in
+            if zoomed, isDragging {
+                isDragging = false
+                dragOffset = 0
+            }
         }
         .sheet(item: $detailEditingPhoto) { editingPhoto in
             LabelEditingView(photoOverride: editingPhoto)
@@ -120,18 +147,21 @@ struct PhotoDetailView: View {
                 .presentationDetents([.medium, .large])
                 .presentationDragIndicator(.visible)
         }
-        .sheet(isPresented: $showPhotoInfo) {
+        .sheet(isPresented: $showPhotoInfo, onDismiss: {
+            // Round-5 수정: Task.sleep(250ms) 레이스 대신 결정적 onDismiss 시트 체이닝
+            if let pending = pendingEditPhoto {
+                pendingEditPhoto = nil
+                detailEditingPhoto = pending
+            }
+        }) {
             if let currentPhoto {
                 PhotoInfoSheetView(
                     photo: currentPhoto.photo,
                     labels: currentLabels,
                     ocrText: mainViewModel.ocrText(for: currentPhoto.id),
                     onEditTags: {
+                        pendingEditPhoto = currentPhoto
                         showPhotoInfo = false
-                        Task {
-                            try? await Task.sleep(for: .milliseconds(250))
-                            detailEditingPhoto = currentPhoto
-                        }
                     }
                 )
                 .presentationDetents([.medium, .large])
@@ -140,15 +170,17 @@ struct PhotoDetailView: View {
         }
     }
 
-    // 아래로 당기기(translation.height > 0)일 때만 닫기 제스처 작동
+    // 아래로 당기기(translation.height > 0)일 때만 최초 축 잠금 후 연속 추적 (공중 정지 버그 해결)
     private var dismissGesture: some Gesture {
         DragGesture(minimumDistance: 12)
             .onChanged { value in
                 guard !isZoomedIn else { return }
-                guard value.translation.height > 0,
-                      value.translation.height > abs(value.translation.width) else { return }
-                isDragging = true
-                dragOffset = value.translation.height
+                if !isDragging {
+                    guard value.translation.height > 0,
+                          value.translation.height > abs(value.translation.width) else { return }
+                    isDragging = true
+                }
+                dragOffset = max(0, value.translation.height)
             }
             .onEnded { value in
                 guard isDragging else { return }

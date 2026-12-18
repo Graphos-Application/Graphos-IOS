@@ -50,6 +50,7 @@ class MainViewModel: ObservableObject {
 
     private var indexingTask: Task<Void, Never>? = nil
     private var activeIndexingRunID: UUID? = nil
+    private var activeSearchID: UUID? = nil
     private var pauseIndexingUntil: Date = .distantPast
     private var photoIndexById: [String: Int] = [:]
     private var cachedTopLibraryTags: [(tag: String, count: Int)] = []
@@ -457,11 +458,14 @@ class MainViewModel: ObservableObject {
         let trimmedPrompt = prompt.trimmingCharacters(in: .whitespacesAndNewlines)
 
         guard !trimmedPrompt.isEmpty else {
+            activeSearchID = nil
             searchingPhotos = nil
             searchUnavailableStatus = nil
             return
         }
 
+        let searchID = UUID()
+        activeSearchID = searchID
         isSearching = true
         let pauseSeconds: TimeInterval = (isCoreMLSearchActive && GraphosCoreMLModelProvider.shared.isCompactModel) ? 0.5 : 6.0
         pauseIndexingUntil = Date().addingTimeInterval(pauseSeconds)
@@ -488,6 +492,8 @@ class MainViewModel: ObservableObject {
                 )
             }.value
 
+            // Round-5 수정: 새 검색이나 취소(resetSearch)가 먼저 실행된 경우 이전 결과 덮어쓰기 차단
+            guard !Task.isCancelled, activeSearchID == searchID else { return }
             searchingPhotos = hits.compactMap { photosById[$0.photoId] }
             lastSearchHitsById = Dictionary(uniqueKeysWithValues: hits.map { ($0.photoId, $0) })
             isSearching = false
@@ -505,6 +511,7 @@ class MainViewModel: ObservableObject {
                 recordsById: recordsSnapshot
             )
         }.value
+        guard !Task.isCancelled, activeSearchID == searchID else { return }
         let directMatches = directHits.compactMap { photosById[$0.photoId] }
         lastSearchHitsById = Dictionary(uniqueKeysWithValues: directHits.map { ($0.photoId, $0) })
 
@@ -527,16 +534,19 @@ class MainViewModel: ObservableObject {
         var seenIds = Set(directMatches.map(\.id))
 
         if let target = await nlpService.convertPromptToSearchTargetLabels(prompt: trimmedPrompt, availableLabels: availableLabels) {
+            guard !Task.isCancelled, activeSearchID == searchID else { return }
             for photo in filterPhotos(target: target) where seenIds.insert(photo.id).inserted {
                 merged.append(photo)
             }
         }
 
+        guard !Task.isCancelled, activeSearchID == searchID else { return }
         searchingPhotos = merged
         isSearching = false
     }
 
     func resetSearch(){
+        activeSearchID = nil
         searchingPhotos = nil
         lastSearchHitsById = [:]
         searchUnavailableStatus = nil

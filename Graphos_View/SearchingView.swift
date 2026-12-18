@@ -9,6 +9,8 @@ struct SearchingView: View {
 
     @FocusState.Binding var isTextFieldFocused: Bool
     @State private var recentQueries: [String] = []
+    @State private var cachedTopTags: [(tag: String, count: Int)] = []
+    @State private var searchTask: Task<Void, Never>? = nil
     @State private var activeQuery: String = ""
     @State private var showScoreBadges: Bool = true
 
@@ -43,7 +45,12 @@ struct SearchingView: View {
         }
         .background(Color(.systemBackground))
         .task {
+            cachedTopTags = mainViewModel.topLibraryTags(limit: 10)
             recentQueries = await mainViewModel.loadRecentSearchPrompts()
+        }
+        .onDisappear {
+            searchTask?.cancel()
+            searchTask = nil
         }
     }
 
@@ -64,6 +71,8 @@ struct SearchingView: View {
 
                 if !searchQuery.isEmpty {
                     Button {
+                        searchTask?.cancel()
+                        searchTask = nil
                         searchQuery = ""
                         activeQuery = ""
                         mainViewModel.resetSearch()
@@ -80,6 +89,8 @@ struct SearchingView: View {
             .background(Color(.secondarySystemBackground), in: RoundedRectangle(cornerRadius: 12, style: .continuous))
 
             Button("취소") {
+                searchTask?.cancel()
+                searchTask = nil
                 withAnimation(.easeOut(duration: 0.2)) {
                     isSearching = false
                     searchQuery = ""
@@ -100,9 +111,10 @@ struct SearchingView: View {
     private func submitSearch(_ query: String) {
         let trimmed = query.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !trimmed.isEmpty else { return }
+        searchTask?.cancel()
         activeQuery = trimmed
         isTextFieldFocused = false
-        Task {
+        searchTask = Task {
             await mainViewModel.searchPhotos(prompt: trimmed)
         }
         Task {
@@ -168,7 +180,7 @@ struct SearchingView: View {
             } else {
                 GeometryReader { geometry in
                     let totalSpacing = gridSpacing * CGFloat(columnCount - 1)
-                    let cellSide = (geometry.size.width - totalSpacing) / CGFloat(columnCount)
+                    let cellSide = max(1, (geometry.size.width - totalSpacing) / CGFloat(columnCount))
 
                     ScrollView {
                         HStack {
@@ -257,7 +269,7 @@ struct SearchingView: View {
     }
 
     private var discoveryHome: some View {
-        let topTags = mainViewModel.topLibraryTags(limit: 10)
+        let topTags = cachedTopTags
 
         return ScrollView {
             VStack(alignment: .leading, spacing: 24) {

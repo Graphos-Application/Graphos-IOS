@@ -34,11 +34,16 @@ struct HybridPhotoSearchEngine {
         let topDropMargin: Float
 
         nonisolated static func forEmbeddingDim(_ dim: Int) -> SearchCalibration {
-            // SO400M/Large(>=1024d) 실측 v5/v6 분포 vs 경량 Base(<=768d) 분포 대응
-            if dim >= 1024 {
-                return SearchCalibration(absFloor: 0.120, docSimFloor: 0.132, topDropMargin: 0.026)
+            // Round-6 Phase-4 실측 OOD/Doc 분포 기반 3단계 정밀 캘리브레이션:
+            // - SO400M(>=1152d): TruePos 0.174 / MaxFP 0.103
+            // - Large(1024d):    TruePos 0.169 / MaxFP 0.081~0.087 (Margin +0.083~+0.087)
+            // - Base(<=768d):    TruePos 0.153 / MaxFP 0.098~0.104 (Margin +0.051~+0.054)
+            if dim >= 1152 {
+                return SearchCalibration(absFloor: 0.120, docSimFloor: 0.130, topDropMargin: 0.028)
+            } else if dim >= 1024 {
+                return SearchCalibration(absFloor: 0.112, docSimFloor: 0.124, topDropMargin: 0.032)
             } else {
-                return SearchCalibration(absFloor: 0.116, docSimFloor: 0.128, topDropMargin: 0.028)
+                return SearchCalibration(absFloor: 0.114, docSimFloor: 0.124, topDropMargin: 0.030)
             }
         }
     }

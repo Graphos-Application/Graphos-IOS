@@ -421,12 +421,6 @@ final class GraphosCoreMLModelProvider: @unchecked Sendable {
         "qr", "usb", "ppt", "ktx", "tv", "atm", "pcb", "lcd", "ssd", "ram", "ios", "mac"
     ]
 
-    private static let nonPhotoDigitalKeywords: [String] = [
-        "영수증", "필기", "메모", "문서", "캡처", "노트", "악보", "타브", "스크린샷", "스샷",
-        "카톡", "카카오톡", "시간표", "슬라이드", "ppt", "pdf", "코드", "차트", "그래프", "다이어그램",
-        "회로도", "qr", "바코드", "기프티콘", "쿠폰"
-    ]
-
     private nonisolated static func normalizeKnownAcronyms(_ text: String) -> String {
         let tokens = text.split(separator: " ", omittingEmptySubsequences: false)
         let mapped = tokens.map { raw -> String in
@@ -513,38 +507,21 @@ final class GraphosCoreMLModelProvider: @unchecked Sendable {
 
         let cleaned = Self.cleanSearchCommand(rawTrimmed)
         let acronymNormalized = Self.normalizeKnownAcronyms(cleaned)
-        let cleanedLow = cleaned.lowercased()
-        let isDigitalOrDoc = Self.nonPhotoDigitalKeywords.contains(where: { cleanedLow.contains($0) })
 
-        var weightedVariants: [(String, Float)] = []
+        // Round-6 실측 Ablation 반영:
+        // v4/v5/v6에서 짧은 한국어 키워드(45% 비율)를 직접 학습했으므로, 4개 Student 전 모델에서
+        // 단일 원문 인코딩(T1_raw)이 "~ 사진" 앙상블(T2/T3)보다 Short R@10이 높고 텍스트 추론 지연도 2배 빠름!
+        // 단, 영문 약어 대소문자 정규화("3d" -> "3D")가 발생한 경우에만 원문과 50:50 결합.
+        let finalVec: [Float]
         if acronymNormalized != cleaned {
-            weightedVariants.append((cleaned, 0.35))
-            weightedVariants.append((acronymNormalized, 0.40))
+            let v1 = try encodeText(cleaned)
+            let v2 = try encodeText(acronymNormalized)
+            var sum = [Float](repeating: 0, count: v1.count)
+            vDSP_vadd(v1, 1, v2, 1, &sum, 1, vDSP_Length(v1.count))
+            finalVec = l2Normalize(sum)
         } else {
-            weightedVariants.append((cleaned, 0.65))
+            finalVec = try encodeText(acronymNormalized)
         }
-
-        // 자연물/사물 짧은 키워드(<=8자, <=2어절)만 "~ 사진" 보조 프롬프트를 가중 결합 (디지털/문서 캡처에는 생략)
-        let wordCount = cleaned.split(whereSeparator: \.isWhitespace).count
-        if !isDigitalOrDoc, cleaned.count <= 8, !cleaned.contains("사진"), wordCount <= 2 {
-            weightedVariants.append(("\(acronymNormalized) 사진", 0.35))
-        }
-
-        var sumVec: [Float]? = nil
-        for (text, weight) in weightedVariants {
-            let vec = try encodeText(text)
-            var w = weight
-            var scaled = [Float](repeating: 0, count: vec.count)
-            vDSP_vsmul(vec, 1, &w, &scaled, 1, vDSP_Length(vec.count))
-            if var acc = sumVec, acc.count == scaled.count {
-                vDSP_vadd(acc, 1, scaled, 1, &acc, 1, vDSP_Length(scaled.count))
-                sumVec = acc
-            } else {
-                sumVec = scaled
-            }
-        }
-        guard let sumVec else { return try encodeText(cleaned) }
-        let finalVec = l2Normalize(sumVec)
 
         stateLock.lock()
         queryEmbeddingCache[rawTrimmed] = finalVec
